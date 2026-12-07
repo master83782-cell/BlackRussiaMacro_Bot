@@ -2,6 +2,7 @@ import asyncio
 import os
 import csv
 import io
+import logging
 from html import escape
 from aiohttp import web  # ДОБАВЛЕНО для работы веб-сервера на Render
 
@@ -9,7 +10,7 @@ import aiosqlite
 from aiogram import BaseMiddleware, Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramRetryAfter
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -63,6 +64,7 @@ def get_admin_role(user_id: int):
     return ADMIN_CACHE.get(user_id)
 
 router = Router()
+logger = logging.getLogger(__name__)
 CATEGORIES = {
     "bluestacks": "BlueStacks",
     "mumu": "MuMu Player",
@@ -73,6 +75,20 @@ KINDS = {
     "app": {"emoji": "📱", "name": "Приложение", "plural": "Приложения", "reply": "📱 Приложения"},
     "tutorial": {"emoji": "🎥", "name": "Туториал", "plural": "Туториалы", "reply": "🎥 Туториалы"},
 }
+
+# ---------- Форматы файлов ----------
+APP_EXTENSIONS = (".apk", ".zip", ".lua")
+
+def allowed_extensions(kind):
+    return APP_EXTENSIONS if kind == "app" else (".apk",)
+
+def file_prompt(kind):
+    return "файл APK, ZIP или LUA" if kind == "app" else "APK-файл"
+
+def file_label(file_name):
+    # У старых записей имя не сохранено: раньше принимались только APK
+    ext = os.path.splitext(file_name or "")[1].lower()
+    return ext[1:].upper() if ext in APP_EXTENSIONS else "APK"
 
 class AddItem(StatesGroup):
     category = State()
@@ -129,6 +145,7 @@ def kb_admin(user_id: int):
         [InlineKeyboardButton(text="📝 Управление макросами", callback_data="adm:kind:macro")],
         [InlineKeyboardButton(text="📱 Управление приложениями", callback_data="adm:kind:app")],
         [InlineKeyboardButton(text="🎥 Управление туториалами", callback_data="adm:kind:tutorial")],
+        [InlineKeyboardButton(text="🎧 Поддержка", callback_data="tk:menu")],
     ]
     if is_superadmin(user_id):
         buttons.append([InlineKeyboardButton(text="📢 Рассылка пользователям", callback_data="adm:broadcast")])
@@ -248,6 +265,43 @@ async def init_db():
         if "last_seen" not in user_cols:
             await db.execute("ALTER TABLE users ADD COLUMN last_seen TEXT")
             await db.execute("UPDATE users SET last_seen = joined_at WHERE last_seen IS NULL")
+
+        if "file_name" not in item_cols:
+            await db.execute("ALTER TABLE items ADD COLUMN file_name TEXT")
+
+        # ---------- Обращения в поддержку ----------
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS support_tickets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                user_name TEXT DEFAULT '',
+                username TEXT,
+                status TEXT NOT NULL DEFAULT 'new',
+                unread INTEGER NOT NULL DEFAULT 0,
+                last_direction TEXT NOT NULL DEFAULT 'in',
+                admin_id INTEGER,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                last_message_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                closed_at TEXT
+            )
+        """)
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS support_messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ticket_id INTEGER NOT NULL,
+                direction TEXT NOT NULL,
+                sender_id INTEGER NOT NULL,
+                text TEXT DEFAULT '',
+                content_type TEXT NOT NULL DEFAULT 'text',
+                file_id TEXT,
+                chat_id INTEGER,
+                message_id INTEGER,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        # Не больше одного незакрытого обращения на пользователя
+        await db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_support_open ON support_tickets(user_id) WHERE status!='closed'")
+        await db.execute("CREATE INDEX IF NOT EXISTS idx_support_msg_ticket ON support_messages(ticket_id, id)")
 
         async with db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='macros'") as cur:
             old_exists = await cur.fetchone()
@@ -403,11 +457,11 @@ async def prompt_subscription(target):
         await target.message.answer(text, reply_markup=markup)
 
 # ---------- items ----------
-async def add_item(kind, category, title, description, content, guide, video_file_id, apk_file_id):
+async def add_item(kind, category, title, description, content, guide, video_file_id, apk_file_id, file_name=None):
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
-            "INSERT INTO items(kind,category,title,description,content,guide,video_file_id,apk_file_id) VALUES(?,?,?,?,?,?,?,?)",
-            (kind, category or "", title, description or "", content or "", guide or "", video_file_id, apk_file_id),
+            "INSERT INTO items(kind,category,title,description,content,guide,video_file_id,apk_file_id,file_name) VALUES(?,?,?,?,?,?,?,?,?)",
+            (kind, category or "", title, description or "", content or "", guide or "", video_file_id, apk_file_id, file_name),
         )
         await db.commit()
 
@@ -469,18 +523,22 @@ async def send_item_view(bot: Bot, chat_id: int, item_id: int):
 
     if item["video_file_id"]:
         try:
-            await bot.send_video(chat_id, item["video_file_id"], caption=f"🎥 Видео: {item['title']}")
+            await bot.send_video(chat_id, item["video_file_id"], caption=f"🎥 Видео: {escape(item['title'])}")
         except Exception:
-            pass
+            logger.exception("Не удалось отправить видео элемента %s", item_id)
+            await bot.send_message(chat_id, "⚠️ Не удалось отправить видео. Сообщите в поддержку.")
     if item["apk_file_id"]:
         try:
-            await bot.send_document(chat_id, item["apk_file_id"], caption=f"📦 APK: {item['title']}")
+            await bot.send_document(chat_id, item["apk_file_id"], caption=f"📦 {file_label(item['file_name'])}: {escape(item['title'])}")
         except Exception:
-            pass
+            logger.exception("Не удалось отправить файл элемента %s", item_id)
+            await bot.send_message(chat_id, "⚠️ Не удалось отправить файл. Сообщите в поддержку.")
 
     text = f"<b>{escape(item['title'])}</b>"
     if item["description"]:
         text += f"\n\n{escape(item['description'])}"
+    if item["apk_file_id"] and item["file_name"]:
+        text += f"\n\n📎 Файл: <code>{escape(item['file_name'])}</code>"
     if item["guide"]:
         text += f"\n\n<b>📘 Инструкция:</b>\n{escape(item['guide'])}"
     if item["content"]:
@@ -551,40 +609,127 @@ async def support_start(message: Message, state: FSMContext):
 async def support_button(message: Message, state: FSMContext):
     await support_start(message, state)
 
+SUPPORT_STATUSES = {"new": "🆕 Новое", "in_progress": "🛠 В работе", "closed": "✅ Закрыто"}
+SUPPORT_FILTERS = {
+    "new": ("🆕 Новые", "status='new'"),
+    "wait": ("⏳ Неотвеченные", "status!='closed' AND last_direction='in'"),
+    "work": ("🛠 В работе", "status='in_progress'"),
+    "closed": ("✅ Закрытые", "status='closed'"),
+}
+SUPPORT_LIST_SIZE = 8
+SUPPORT_HISTORY_SIZE = 5
+SUPPORT_PREVIEW = 350  # 5 таких сообщений помещаются в лимит Telegram
+SUPPORT_MEDIA = {"photo", "video", "document", "voice", "audio", "animation", "video_note", "sticker"}
+
+def message_parts(message: Message):
+    ctype = getattr(message.content_type, "value", message.content_type)
+    file_id = None
+    if ctype == "photo":
+        file_id = message.photo[-1].file_id
+    elif ctype in SUPPORT_MEDIA:
+        file_id = getattr(message, ctype).file_id
+    text = message.text or message.caption or ""
+    if ctype == "document" and message.document.file_name:
+        text = f"[{message.document.file_name}] {text}".strip()
+    return ctype, file_id, text
+
+async def db_fetch(sql, args=()):
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(sql, args) as cur:
+            return await cur.fetchall()
+
+async def get_ticket(ticket_id: int):
+    rows = await db_fetch("SELECT * FROM support_tickets WHERE id=?", (ticket_id,))
+    return rows[0] if rows else None
+
+async def find_user_ticket(user_id: int):
+    """Незакрытое обращение пользователя, а если его нет — последнее закрытое."""
+    rows = await db_fetch(
+        "SELECT * FROM support_tickets WHERE user_id=? ORDER BY (status!='closed') DESC, id DESC LIMIT 1", (user_id,))
+    return rows[0] if rows else None
+
+async def insert_support_message(db, ticket_id, direction, sender_id, message, text=None):
+    ctype, file_id, body = message_parts(message)
+    await db.execute(
+        "INSERT INTO support_messages(ticket_id,direction,sender_id,text,content_type,file_id,chat_id,message_id) "
+        "VALUES(?,?,?,?,?,?,?,?)",
+        (ticket_id, direction, sender_id, body if text is None else text, ctype, file_id,
+         message.chat.id, message.message_id))
+
+async def save_user_message(message: Message) -> int:
+    user = message.from_user
+    async with aiosqlite.connect(DB_PATH) as db:
+        # OR IGNORE: уникальный индекс не даст создать второе открытое обращение
+        await db.execute("INSERT OR IGNORE INTO support_tickets(user_id) VALUES(?)", (user.id,))
+        async with db.execute("SELECT id FROM support_tickets WHERE user_id=? AND status!='closed'", (user.id,)) as cur:
+            ticket_id = (await cur.fetchone())[0]
+        await insert_support_message(db, ticket_id, "in", user.id, message)
+        await db.execute(
+            "UPDATE support_tickets SET user_name=?, username=?, unread=unread+1, last_direction='in', "
+            "last_message_at=CURRENT_TIMESTAMP WHERE id=?",
+            (user.full_name, user.username, ticket_id))
+        await db.commit()
+    return ticket_id
+
+async def save_admin_reply(ticket_id: int, admin_id: int, message: Message, text=None):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await insert_support_message(db, ticket_id, "out", admin_id, message, text)
+        await db.execute(
+            "UPDATE support_tickets SET status=CASE WHEN status='closed' THEN status ELSE 'in_progress' END, "
+            "unread=0, last_direction='out', admin_id=?, last_message_at=CURRENT_TIMESTAMP WHERE id=?",
+            (admin_id, ticket_id))
+        await db.commit()
+
+def kb_user_support_reply():
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✍️ Ответить поддержке", callback_data="sup_user_reply")]
+    ])
+
+async def deliver_support_reply(bot: Bot, target_id: int, message: Message):
+    header = "📩 <b>Ответ поддержки:</b>"
+    if message.text and len(message.text) <= 3900:
+        await bot.send_message(target_id, f"{header}\n\n{escape(message.text)}", reply_markup=kb_user_support_reply())
+        return
+    await bot.send_message(target_id, header)
+    await bot.copy_message(target_id, message.chat.id, message.message_id, reply_markup=kb_user_support_reply())
+
 @router.message(Support.text)
 async def support_send(message: Message, state: FSMContext, bot: Bot):
+    text = (message.text or "").strip()
+    # Кнопки меню не должны превращаться в обращения
+    if text in [k["reply"] for k in KINDS.values()]:
+        await state.clear()
+        return await tab_message(message, bot)
+    if text in ("🆘 Поддержка", "/support"):
+        return await message.answer("🆘 Опиши свою проблему одним сообщением.\nДля отмены: /cancel")
+    try:
+        ticket_id = await save_user_message(message)
+    except Exception:
+        logger.exception("Не удалось сохранить обращение")
+        return await message.answer("❌ Не удалось принять сообщение. Попробуйте ещё раз или /cancel.")
     await state.clear()
-    user = message.from_user
-    sent = 0
-    for admin_id in list(ADMIN_CACHE.keys()):
-        try:
-            await bot.send_message(
-                admin_id,
-                f"🆘 <b>Обращение в поддержку</b>\nОт: {escape(user.full_name)}" +
-                (f" (@{escape(user.username)})" if user.username else "") +
-                f"\nID: <code>{user.id}</code>",
-                reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-                    [InlineKeyboardButton(text="↩️ Ответить", callback_data=f"sup_reply:{user.id}")]
-                ]),
-            )
-            await bot.copy_message(admin_id, message.chat.id, message.message_id)
-            sent += 1
-        except Exception:
-            pass
-    if sent > 0:
-        await message.answer("✅ Сообщение отправлено. Администрация ответит вам в ближайшее время.")
-    else:
-        await message.answer("❌ Не удалось доставить сообщение. Попробуйте позже.")
+    await message.answer(
+        f"✅ Сообщение принято (обращение #{ticket_id}). Служба поддержки ответит вам здесь.\n"
+        "Чтобы что-то добавить, снова нажмите «🆘 Поддержка».")
 
+@router.callback_query(F.data == "sup_user_reply")
+async def sup_user_reply(callback: CallbackQuery, state: FSMContext):
+    await state.clear()
+    await state.set_state(Support.text)
+    await callback.message.answer("✍️ Напишите сообщение для службы поддержки.\nДля отмены: /cancel")
+    await callback.answer()
+
+# Кнопка из старых уведомлений, уже лежащих в чатах админов
 @router.callback_query(F.data.startswith("sup_reply:"))
 async def sup_reply_start(callback: CallbackQuery, state: FSMContext):
     if not is_admin(callback.from_user.id): return await callback.answer("Нет доступа.", show_alert=True)
     try: target_id = int(callback.data.split(":")[1])
-    except: return await callback.answer("Ошибка.", show_alert=True)
+    except (ValueError, IndexError): return await callback.answer("Ошибка.", show_alert=True)
     await state.clear()
     await state.update_data(sup_reply_target=target_id)
     await state.set_state(SupportReply.text)
-    await callback.message.answer(f"✏️ Введи ответ для пользователя <code>{target_id}</code>:")
+    await callback.message.answer(f"✏️ Введи ответ для пользователя <code>{target_id}</code>:\nДля отмены: /cancel")
     await callback.answer()
 
 @router.message(SupportReply.text)
@@ -593,12 +738,30 @@ async def sup_reply_send(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
     target_id = data.get("sup_reply_target")
     if not target_id: return await state.clear()
-    try:
-        await bot.send_message(target_id, f"📩 <b>Ответ поддержки:</b>\n\n{escape(message.text or '')}")
-        await message.answer("✅ Ответ отправлен.")
-    except Exception as e:
-        await message.answer(f"❌ Не удалось отправить: {escape(str(e))}")
+    text = message.text or ""
+    if text.startswith("/") or text == "🆘 Поддержка" or text in [k["reply"] for k in KINDS.values()]:
+        return await message.answer("Это команда или кнопка меню, пользователю она не отправлена. Введи ответ или /cancel.")
+    ticket_id = data.get("sup_ticket_id")
+    if ticket_id:
+        ticket = await get_ticket(ticket_id)
+        if not ticket or ticket["status"] == "closed":
+            await state.clear()
+            return await message.answer("Обращение уже закрыто, ответ не отправлен. Сначала откройте его заново.")
+    else:
+        ticket = await find_user_ticket(target_id)
     await state.clear()
+    try:
+        await deliver_support_reply(bot, target_id, message)
+    except Exception as e:
+        return await message.answer(f"❌ Не удалось отправить: {escape(str(e))}")
+    markup = None
+    if ticket:
+        await save_admin_reply(ticket["id"], message.from_user.id, message)
+        markup = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📄 К обращению", callback_data=f"tk:view:{ticket['id']}:0")],
+            [InlineKeyboardButton(text="🎧 Поддержка", callback_data="tk:menu")],
+        ])
+    await message.answer("✅ Ответ отправлен.", reply_markup=markup)
 
 @router.message(Command("reply"))
 async def cmd_reply(message: Message, bot: Bot):
@@ -606,12 +769,186 @@ async def cmd_reply(message: Message, bot: Bot):
     parts = (message.text or "").split(maxsplit=2)
     if len(parts) < 3: return await message.answer("Использование: /reply USER_ID текст")
     try: target_id = int(parts[1])
-    except: return await message.answer("ID должен быть числом.")
+    except ValueError: return await message.answer("ID должен быть числом.")
     try:
-        await bot.send_message(target_id, f"📩 <b>Ответ поддержки:</b>\n\n{escape(parts[2])}")
-        await message.answer("✅ Отправлено.")
+        await bot.send_message(target_id, f"📩 <b>Ответ поддержки:</b>\n\n{escape(parts[2])}", reply_markup=kb_user_support_reply())
     except Exception as e:
-        await message.answer(f"❌ Не удалось: {escape(str(e))}")
+        return await message.answer(f"❌ Не удалось: {escape(str(e))}")
+    ticket = await find_user_ticket(target_id)
+    if ticket:
+        await save_admin_reply(ticket["id"], message.from_user.id, message, text=parts[2])
+    await message.answer("✅ Отправлено.")
+
+# ---------- Поддержка: админ-раздел ----------
+async def show_screen(callback: CallbackQuery, text: str, rows):
+    markup = InlineKeyboardMarkup(inline_keyboard=rows)
+    try:
+        await callback.message.edit_text(text, reply_markup=markup)
+    except TelegramBadRequest as e:
+        if "message is not modified" not in str(e):
+            await callback.message.answer(text, reply_markup=markup)
+
+def short(value, limit):
+    value = value or ""
+    return value if len(value) <= limit else value[:limit] + "…"
+
+async def support_menu_screen(callback: CallbackQuery):
+    counts = {}
+    for key, (_, where) in SUPPORT_FILTERS.items():
+        counts[key] = (await db_fetch(f"SELECT COUNT(*) FROM support_tickets WHERE {where}"))[0][0]
+    unread = (await db_fetch("SELECT COUNT(*) FROM support_tickets WHERE unread>0"))[0][0]
+    rows = [[InlineKeyboardButton(text=f"{title} ({counts[key]})", callback_data=f"tk:list:{key}:0")]
+            for key, (title, _) in SUPPORT_FILTERS.items()]
+    rows.append([InlineKeyboardButton(text="🔄 Обновить", callback_data="tk:menu")])
+    rows.append([InlineKeyboardButton(text="⬅️ В админку", callback_data="adm:open")])
+    await show_screen(callback, f"🎧 <b>Поддержка</b>\n\nНовых: {counts['new']}\nС непрочитанными: {unread}", rows)
+
+async def support_list_screen(callback: CallbackQuery, key: str, page: int):
+    title, where = SUPPORT_FILTERS[key]
+    total = (await db_fetch(f"SELECT COUNT(*) FROM support_tickets WHERE {where}"))[0][0]
+    page = max(0, min(page, (total - 1) // SUPPORT_LIST_SIZE if total else 0))
+    tickets = await db_fetch(
+        f"SELECT t.*, (SELECT CASE WHEN m.text!='' THEN m.text ELSE '[' || m.content_type || ']' END "
+        f"FROM support_messages m WHERE m.ticket_id=t.id ORDER BY m.id DESC LIMIT 1) AS preview "
+        f"FROM support_tickets t WHERE {where} ORDER BY t.last_message_at DESC, t.id DESC LIMIT ? OFFSET ?",
+        (SUPPORT_LIST_SIZE, page * SUPPORT_LIST_SIZE))
+    lines = [f"<b>{title}</b> · {total}"]
+    rows = []
+    for t in tickets:
+        mark = f"🔴{t['unread']} " if t["unread"] else ""
+        name = short(t["user_name"], 30)
+        uname = f" @{t['username']}" if t["username"] else ""
+        lines.append(
+            f"\n{mark}<b>#{t['id']}</b> {escape(name)}{escape(uname)} · <code>{t['user_id']}</code>\n"
+            f"{SUPPORT_STATUSES[t['status']]} · создано {t['created_at']} · посл. {t['last_message_at']} UTC\n"
+            f"💬 {escape(short(t['preview'], 80))}")
+        rows.append([InlineKeyboardButton(text=f"{mark}#{t['id']} {name}"[:60], callback_data=f"tk:view:{t['id']}:0")])
+    if not tickets:
+        lines.append("\nПусто.")
+    nav = []
+    if page: nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"tk:list:{key}:{page-1}"))
+    if (page + 1) * SUPPORT_LIST_SIZE < total: nav.append(InlineKeyboardButton(text="➡️", callback_data=f"tk:list:{key}:{page+1}"))
+    if nav: rows.append(nav)
+    rows.append([InlineKeyboardButton(text="🎧 Поддержка", callback_data="tk:menu")])
+    await show_screen(callback, "\n".join(lines), rows)
+
+async def support_ticket_screen(callback: CallbackQuery, ticket_id: int, page: int = 0):
+    t = await get_ticket(ticket_id)
+    if not t:
+        return await callback.message.answer("Обращение не найдено.")
+    total = (await db_fetch("SELECT COUNT(*) FROM support_messages WHERE ticket_id=?", (ticket_id,)))[0][0]
+    page = max(0, min(page, (total - 1) // SUPPORT_HISTORY_SIZE if total else 0))
+    messages = await db_fetch(
+        "SELECT * FROM support_messages WHERE ticket_id=? ORDER BY id DESC LIMIT ? OFFSET ?",
+        (ticket_id, SUPPORT_HISTORY_SIZE, page * SUPPORT_HISTORY_SIZE))
+    uname = f" @{t['username']}" if t["username"] else ""
+    lines = [
+        f"📄 <b>Обращение #{ticket_id}</b> · {SUPPORT_STATUSES[t['status']]}",
+        f"{escape(short(t['user_name'], 60))}{escape(uname)} · <code>{t['user_id']}</code>",
+        f"Создано: {t['created_at']} UTC",
+    ]
+    if t["closed_at"]: lines.append(f"Закрыто: {t['closed_at']} UTC")
+    if t["unread"]: lines.append(f"🔴 Непрочитанных: {t['unread']}")
+    full = []
+    for number, m in enumerate(reversed(messages), 1):
+        who = "👤 Пользователь" if m["direction"] == "in" else f"🎧 Админ <code>{m['sender_id']}</code>"
+        kind = "" if m["content_type"] == "text" else f"📎 [{m['content_type']}] "
+        lines.append(f"\n<b>{number}.</b> {who} · {m['created_at']}\n{kind}{escape(short(m['text'], SUPPORT_PREVIEW))}")
+        if m["content_type"] != "text" or len(m["text"]) > SUPPORT_PREVIEW:
+            full.append(InlineKeyboardButton(text=f"🔎 {number}", callback_data=f"tk:msg:{m['id']}"))
+    rows = [full] if full else []
+    nav = []
+    if (page + 1) * SUPPORT_HISTORY_SIZE < total: nav.append(InlineKeyboardButton(text="⬅️ Раньше", callback_data=f"tk:view:{ticket_id}:{page+1}"))
+    if page: nav.append(InlineKeyboardButton(text="Позже ➡️", callback_data=f"tk:view:{ticket_id}:{page-1}"))
+    if nav: rows.append(nav)
+    if t["status"] == "closed":
+        rows.append([InlineKeyboardButton(text="♻️ Открыть заново", callback_data=f"tk:reopen:{ticket_id}")])
+    else:
+        rows.append([InlineKeyboardButton(text="↩️ Ответить", callback_data=f"tk:reply:{ticket_id}")])
+        actions = []
+        if t["status"] != "in_progress": actions.append(InlineKeyboardButton(text="🛠 В работу", callback_data=f"tk:work:{ticket_id}"))
+        actions.append(InlineKeyboardButton(text="✅ Закрыть", callback_data=f"tk:close:{ticket_id}"))
+        rows.append(actions)
+    if t["unread"]: rows.append([InlineKeyboardButton(text="👁 Прочитано", callback_data=f"tk:read:{ticket_id}")])
+    rows.append([InlineKeyboardButton(text="🔄 Обновить", callback_data=f"tk:view:{ticket_id}:0"),
+                 InlineKeyboardButton(text="🎧 Поддержка", callback_data="tk:menu")])
+    await show_screen(callback, "\n".join(lines), rows)
+
+async def send_support_message_full(callback: CallbackQuery, bot: Bot, message_db_id: int):
+    found = await db_fetch("SELECT * FROM support_messages WHERE id=?", (message_db_id,))
+    if not found:
+        return await callback.message.answer("Сообщение не найдено.")
+    m = found[0]
+    chat_id = callback.from_user.id
+    try:
+        if m["file_id"]:
+            await getattr(bot, f"send_{m['content_type']}")(chat_id, m["file_id"])
+            if m["text"]: await bot.send_message(chat_id, escape(m["text"][:4000]))
+        elif m["content_type"] == "text":
+            await bot.send_message(chat_id, escape(m["text"]))
+        else:
+            await bot.copy_message(chat_id, m["chat_id"], m["message_id"])
+    except Exception:
+        logger.exception("Не удалось показать сообщение поддержки %s", message_db_id)
+        await callback.message.answer("❌ Не удалось показать сообщение: возможно, оно удалено.")
+
+@router.callback_query(F.data.startswith("tk:"))
+async def support_admin(callback: CallbackQuery, state: FSMContext, bot: Bot):
+    # Единая проверка прав для всех действий раздела (любая админ-роль)
+    if not is_admin(callback.from_user.id): return await callback.answer("Нет доступа.", show_alert=True)
+    parts = callback.data.split(":")
+    try:
+        action = parts[1]
+        if action == "list":
+            key, page = parts[2], int(parts[3])
+            if key not in SUPPORT_FILTERS: raise ValueError(key)
+        elif action != "menu":
+            if action not in ("view", "msg", "reply", "read", "work", "close", "reopen"): raise ValueError(action)
+            target = int(parts[2])
+            page = int(parts[3]) if action == "view" else 0
+    except (ValueError, IndexError):
+        return await callback.answer("Некорректный запрос.", show_alert=True)
+
+    await state.clear()  # уход из режима ответа, чтобы следующий текст не улетел пользователю
+    if action == "menu":
+        await support_menu_screen(callback)
+    elif action == "list":
+        await support_list_screen(callback, key, page)
+    elif action == "view":
+        await support_ticket_screen(callback, target, page)
+    elif action == "msg":
+        await send_support_message_full(callback, bot, target)
+    else:
+        t = await get_ticket(target)
+        if not t: return await callback.answer("Не найдено.", show_alert=True)
+        if t["status"] == "closed" and action in ("reply", "work", "close"):
+            await callback.answer("Обращение уже закрыто.", show_alert=True)
+            return await support_ticket_screen(callback, target)
+        if action == "reply":
+            await state.update_data(sup_reply_target=t["user_id"], sup_ticket_id=target)
+            await state.set_state(SupportReply.text)
+            await callback.message.answer(f"✏️ Введи ответ по обращению #{target} (текст или файл).\nДля отмены: /cancel")
+            return await callback.answer()
+        sql = {
+            "read": "UPDATE support_tickets SET unread=0 WHERE id=?",
+            "work": "UPDATE support_tickets SET status='in_progress' WHERE id=?",
+            "close": "UPDATE support_tickets SET status='closed', unread=0, closed_at=CURRENT_TIMESTAMP WHERE id=?",
+            "reopen": "UPDATE support_tickets SET status='in_progress', closed_at=NULL WHERE id=? AND status='closed'",
+        }[action]
+        try:
+            async with aiosqlite.connect(DB_PATH) as db:
+                await db.execute(sql, (target,))
+                await db.commit()
+        except aiosqlite.IntegrityError:
+            return await callback.answer("У пользователя уже есть другое открытое обращение.", show_alert=True)
+        await audit_admin(callback.from_user.id, f"support_{action}", t["user_id"], f"обращение #{target}")
+        if action == "close":
+            try:
+                await bot.send_message(t["user_id"], f"✅ Обращение #{target} закрыто. Если вопрос остался, нажмите «🆘 Поддержка».")
+            except Exception:
+                logger.warning("Не удалось уведомить пользователя о закрытии #%s", target)
+        await support_ticket_screen(callback, target)
+    await callback.answer()
 
 # ---------- Пользовательские вкладки ----------
 @router.message(StateFilter(None), F.text.in_([k["reply"] for k in KINDS.values()]))
@@ -820,7 +1157,8 @@ async def add_video(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id): return await state.clear()
     await state.update_data(video_file_id=message.video.file_id)
     await state.set_state(AddItem.apk)
-    await message.answer("✅ Видео принято! Теперь отправь APK-файл (или /skip).")
+    kind = (await state.get_data()).get("kind")
+    await message.answer(f"✅ Видео принято! Теперь отправь {file_prompt(kind)} (или /skip).")
 
 @router.message(AddItem.video, F.document)
 async def add_video_doc(message: Message, state: FSMContext):
@@ -829,7 +1167,8 @@ async def add_video_doc(message: Message, state: FSMContext):
     if (doc.mime_type or "").startswith("video/") or (doc.file_name or "").lower().endswith((".mp4", ".mov", ".m4v", ".webm")):
         await state.update_data(video_file_id=doc.file_id)
         await state.set_state(AddItem.apk)
-        await message.answer("✅ Видео-файл принят! Теперь отправь APK (или /skip).")
+        kind = (await state.get_data()).get("kind")
+        await message.answer(f"✅ Видео-файл принят! Теперь отправь {file_prompt(kind)} (или /skip).")
     else:
         await message.answer("Это не видео. Отправь видео или /skip.")
 
@@ -838,7 +1177,8 @@ async def add_video_skip(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id): return await state.clear()
     await state.update_data(video_file_id=None)
     await state.set_state(AddItem.apk)
-    await message.answer("Видео пропущено. Теперь отправь APK-файл (или /skip).")
+    kind = (await state.get_data()).get("kind")
+    await message.answer(f"Видео пропущено. Теперь отправь {file_prompt(kind)} (или /skip).")
 
 @router.message(AddItem.video)
 async def add_video_invalid(message: Message, state: FSMContext):
@@ -849,9 +1189,11 @@ async def add_video_invalid(message: Message, state: FSMContext):
 async def add_apk(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id): return await state.clear()
     doc = message.document
-    if not (doc.file_name or "").lower().endswith(".apk"):
-        return await message.answer("Нужен файл с расширением .apk или /skip.")
-    await state.update_data(apk_file_id=doc.file_id)
+    kind = (await state.get_data()).get("kind")
+    extensions = allowed_extensions(kind)
+    if not (doc.file_name or "").lower().endswith(extensions):
+        return await message.answer(f"Нужен файл с расширением {', '.join(extensions)} или /skip.")
+    await state.update_data(apk_file_id=doc.file_id, file_name=doc.file_name)
     
     data = await state.get_data()
     if data.get("kind") == "macro":
@@ -859,23 +1201,24 @@ async def add_apk(message: Message, state: FSMContext):
         await message.answer("✅ APK принят! Теперь отправь текст макроса.")
     else:
         await state.set_state(AddItem.guide)
-        await message.answer("✅ APK принят! Введи инструкцию или /skip.")
+        await message.answer(f"✅ {file_label(doc.file_name)} принят: <code>{escape(doc.file_name)}</code>\nВведи инструкцию или /skip.")
 
 @router.message(AddItem.apk, F.text == "/skip")
 async def add_apk_skip(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id): return await state.clear()
-    await state.update_data(apk_file_id=None)
+    await state.update_data(apk_file_id=None, file_name=None)
     data = await state.get_data()
     if data.get("kind") == "macro":
         await state.set_state(AddItem.content)
         await message.answer("APK пропущен. Теперь отправь текст макроса.")
     else:
         await state.set_state(AddItem.guide)
-        await message.answer("APK пропущен. Введи инструкцию или /skip.")
+        await message.answer("Файл пропущен. Введи инструкцию или /skip.")
 
 @router.message(AddItem.apk)
 async def add_apk_invalid(message: Message, state: FSMContext):
-    await message.answer("Отправь APK-файл документом или /skip.")
+    kind = (await state.get_data()).get("kind")
+    await message.answer(f"Отправь {file_prompt(kind)} документом или /skip.")
 
 # --- ТЕКСТ МАКРОСА ---
 @router.message(AddItem.content, F.document)
@@ -907,7 +1250,8 @@ async def add_guide(message: Message, state: FSMContext):
     await add_item(
         kind=kind, category=data.get("category", ""), title=data["title"], 
         description=data.get("description", ""), content=data.get("content", ""), guide=guide, 
-        video_file_id=data.get("video_file_id"), apk_file_id=data.get("apk_file_id")
+        video_file_id=data.get("video_file_id"), apk_file_id=data.get("apk_file_id"),
+        file_name=data.get("file_name")
     )
     await state.clear()
     await message.answer(f"✅ {KINDS[kind]['name']} сохранён!", reply_markup=kb_admin_kind(kind))
@@ -975,7 +1319,7 @@ async def edit_item_choose(callback: CallbackQuery, state: FSMContext):
         [InlineKeyboardButton(text="Название", callback_data=f"editfield:{item_id}:title"), 
          InlineKeyboardButton(text="Описание", callback_data=f"editfield:{item_id}:description")],
         [InlineKeyboardButton(text="Заменить видео", callback_data=f"editfield:{item_id}:video")],
-        [InlineKeyboardButton(text="Заменить APK", callback_data=f"editfield:{item_id}:apk")],
+        [InlineKeyboardButton(text="Заменить файл (APK/ZIP/LUA)" if kind == "app" else "Заменить APK", callback_data=f"editfield:{item_id}:apk")],
     ]
     # Текст есть только у макроса
     if kind == "macro": 
@@ -998,7 +1342,7 @@ async def edit_field(callback: CallbackQuery, state: FSMContext):
     await state.update_data(edit_item_id=item_id, edit_field=field, edit_kind=item["kind"])
     await state.set_state(EditItem.value)
     if field == "video": await callback.message.answer("Отправь новое видео (или /skip).")
-    elif field == "apk": await callback.message.answer("Отправь новый APK (или /skip).")
+    elif field == "apk": await callback.message.answer(f"Отправь новый {file_prompt(item['kind'])} (или /skip).")
     else: await callback.message.answer("Отправь новое значение текстом.")
     await callback.answer()
 
@@ -1023,9 +1367,10 @@ async def edit_value_document(message: Message, state: FSMContext):
     doc = message.document
     
     if field == "apk":
-        if not (doc.file_name or "").lower().endswith(".apk"): return await message.answer("Нужен .apk файл.")
+        extensions = allowed_extensions(data.get("edit_kind"))
+        if not (doc.file_name or "").lower().endswith(extensions): return await message.answer(f"Нужен файл {', '.join(extensions)}.")
         async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("UPDATE items SET apk_file_id=? WHERE id=?", (doc.file_id, item_id))
+            await db.execute("UPDATE items SET apk_file_id=?, file_name=? WHERE id=?", (doc.file_id, doc.file_name, item_id))
             await db.commit()
     elif field == "video":
         if not ((doc.mime_type or "").startswith("video/") or (doc.file_name or "").lower().endswith((".mp4", ".mov", ".m4v", ".webm"))): return await message.answer("Нужен видео-файл.")
@@ -1053,6 +1398,8 @@ async def edit_value(message: Message, state: FSMContext):
             col = "video_file_id" if field == "video" else "apk_file_id"
             async with aiosqlite.connect(DB_PATH) as db:
                 await db.execute(f"UPDATE items SET {col}=NULL WHERE id=?", (item_id,))
+                if field == "apk":
+                    await db.execute("UPDATE items SET file_name=NULL WHERE id=?", (item_id,))
                 await db.commit()
             await state.clear()
             await message.answer("✅ Файл удалён.", reply_markup=kb_admin_kind(kind))
