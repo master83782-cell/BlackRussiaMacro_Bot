@@ -124,6 +124,9 @@ class Support(StatesGroup):
 class SupportReply(StatesGroup):
     text = State()
 
+class Idea(StatesGroup):
+    text = State()
+
 class ManageAdmins(StatesGroup):
     add_id = State()
     add_role = State()
@@ -136,6 +139,7 @@ def kb_home():
         keyboard=[
             [KeyboardButton(text="📝 Макросы"), KeyboardButton(text="📱 Приложения")],
             [KeyboardButton(text="🎥 Туториалы"), KeyboardButton(text="🆘 Поддержка")],
+            [KeyboardButton(text="💡 Предложить идею")],
         ],
         resize_keyboard=True,
     )
@@ -146,6 +150,7 @@ def kb_admin(user_id: int):
         [InlineKeyboardButton(text="📱 Управление приложениями", callback_data="adm:kind:app")],
         [InlineKeyboardButton(text="🎥 Управление туториалами", callback_data="adm:kind:tutorial")],
         [InlineKeyboardButton(text="🎧 Поддержка", callback_data="tk:menu")],
+        [InlineKeyboardButton(text="💡 Идеи", callback_data="idea:menu")],
     ]
     if is_superadmin(user_id):
         buttons.append([InlineKeyboardButton(text="📢 Рассылка пользователям", callback_data="adm:broadcast")])
@@ -302,6 +307,21 @@ async def init_db():
         # Не больше одного незакрытого обращения на пользователя
         await db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_support_open ON support_tickets(user_id) WHERE status!='closed'")
         await db.execute("CREATE INDEX IF NOT EXISTS idx_support_msg_ticket ON support_messages(ticket_id, id)")
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS ideas (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                user_name TEXT DEFAULT '',
+                username TEXT,
+                text TEXT DEFAULT '',
+                content_type TEXT NOT NULL DEFAULT 'text',
+                file_id TEXT,
+                status TEXT NOT NULL DEFAULT 'new',
+                admin_id INTEGER,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                decided_at TEXT
+            )
+        """)
 
         async with db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='macros'") as cur:
             old_exists = await cur.fetchone()
@@ -661,7 +681,10 @@ async def save_user_message(message: Message) -> int:
     user = message.from_user
     async with aiosqlite.connect(DB_PATH) as db:
         # OR IGNORE: уникальный индекс не даст создать второе открытое обращение
-        await db.execute("INSERT OR IGNORE INTO support_tickets(user_id) VALUES(?)", (user.id,))
+        # WHERE NOT EXISTS: чтобы номера обращений не пропускались
+        await db.execute(
+            "INSERT OR IGNORE INTO support_tickets(user_id) SELECT ? WHERE NOT EXISTS "
+            "(SELECT 1 FROM support_tickets WHERE user_id=? AND status!='closed')", (user.id, user.id))
         async with db.execute("SELECT id FROM support_tickets WHERE user_id=? AND status!='closed'", (user.id,)) as cur:
             ticket_id = (await cur.fetchone())[0]
         await insert_support_message(db, ticket_id, "in", user.id, message)
@@ -701,6 +724,9 @@ async def support_send(message: Message, state: FSMContext, bot: Bot):
     if text in [k["reply"] for k in KINDS.values()]:
         await state.clear()
         return await tab_message(message, bot)
+    if text == IDEA_BUTTON:
+        await state.clear()
+        return await idea_start(message, state)
     if text in ("🆘 Поддержка", "/support"):
         return await message.answer("🆘 Опиши свою проблему одним сообщением.\nДля отмены: /cancel")
     try:
@@ -739,7 +765,7 @@ async def sup_reply_send(message: Message, state: FSMContext, bot: Bot):
     target_id = data.get("sup_reply_target")
     if not target_id: return await state.clear()
     text = message.text or ""
-    if text.startswith("/") or text == "🆘 Поддержка" or text in [k["reply"] for k in KINDS.values()]:
+    if text.startswith("/") or text in ("🆘 Поддержка", IDEA_BUTTON) or text in [k["reply"] for k in KINDS.values()]:
         return await message.answer("Это команда или кнопка меню, пользователю она не отправлена. Введи ответ или /cancel.")
     ticket_id = data.get("sup_ticket_id")
     if ticket_id:
@@ -948,6 +974,132 @@ async def support_admin(callback: CallbackQuery, state: FSMContext, bot: Bot):
             except Exception:
                 logger.warning("Не удалось уведомить пользователя о закрытии #%s", target)
         await support_ticket_screen(callback, target)
+    await callback.answer()
+
+# ---------- Предложка идей ----------
+IDEA_BUTTON = "💡 Предложить идею"
+IDEA_STATUSES = {"new": "🆕 Новые", "accepted": "👍 Принятые", "done": "✅ Реализованные", "rejected": "❌ Отклонённые"}
+IDEA_DAILY_LIMIT = 5
+IDEA_PAGE_SIZE = 8
+IDEA_NOTICES = {
+    "accepted": "👍 Ваша идея #{} принята.",
+    "done": "✅ Ваша идея #{} реализована. Спасибо!",
+    "rejected": "Ваша идея #{} отклонена. Спасибо за предложение!",
+}
+
+async def ideas_today(user_id: int) -> int:
+    return (await db_fetch(
+        "SELECT COUNT(*) FROM ideas WHERE user_id=? AND created_at>=datetime('now','-1 day')", (user_id,)))[0][0]
+
+@router.message(StateFilter(None), Command("idea"))
+@router.message(StateFilter(None), F.text == IDEA_BUTTON)
+async def idea_start(message: Message, state: FSMContext):
+    if await ideas_today(message.from_user.id) >= IDEA_DAILY_LIMIT:
+        return await message.answer(f"За сутки можно отправить не больше {IDEA_DAILY_LIMIT} идей. Попробуйте позже.")
+    await state.set_state(Idea.text)
+    await message.answer("💡 Опиши идею одним сообщением (можно с фото или файлом).\nДля отмены: /cancel")
+
+@router.message(Idea.text)
+async def idea_send(message: Message, state: FSMContext, bot: Bot):
+    text = (message.text or "").strip()
+    if text in [k["reply"] for k in KINDS.values()]:
+        await state.clear()
+        return await tab_message(message, bot)
+    if text == "🆘 Поддержка":
+        await state.clear()
+        return await support_start(message, state)
+    if text.startswith("/") or text == IDEA_BUTTON:
+        return await message.answer("Опиши идею сообщением или нажми /cancel.")
+    ctype, file_id, body = message_parts(message)
+    if ctype != "text" and ctype not in SUPPORT_MEDIA:
+        return await message.answer("Отправь идею текстом, фото, видео или файлом.")
+    user = message.from_user
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "INSERT INTO ideas(user_id,user_name,username,text,content_type,file_id) VALUES(?,?,?,?,?,?)",
+            (user.id, user.full_name, user.username, body, ctype, file_id))
+        await db.commit()
+        idea_id = cur.lastrowid
+    await state.clear()
+    await message.answer(f"✅ Идея #{idea_id} принята на рассмотрение. Спасибо!")
+
+async def ideas_menu_screen(callback: CallbackQuery):
+    counts = dict(await db_fetch("SELECT status, COUNT(*) FROM ideas GROUP BY status"))
+    rows = [[InlineKeyboardButton(text=f"{title} ({counts.get(key, 0)})", callback_data=f"idea:list:{key}:0")]
+            for key, title in IDEA_STATUSES.items()]
+    rows.append([InlineKeyboardButton(text="⬅️ В админку", callback_data="adm:open")])
+    await show_screen(callback, "💡 <b>Идеи пользователей</b>", rows)
+
+async def ideas_list_screen(callback: CallbackQuery, status: str, page: int):
+    total = (await db_fetch("SELECT COUNT(*) FROM ideas WHERE status=?", (status,)))[0][0]
+    page = max(0, min(page, (total - 1) // IDEA_PAGE_SIZE if total else 0))
+    ideas = await db_fetch("SELECT * FROM ideas WHERE status=? ORDER BY id DESC LIMIT ? OFFSET ?",
+                           (status, IDEA_PAGE_SIZE, page * IDEA_PAGE_SIZE))
+    rows = [[InlineKeyboardButton(text=f"#{i['id']} {i['text'] or '[' + i['content_type'] + ']'}"[:60],
+                                  callback_data=f"idea:view:{i['id']}")] for i in ideas]
+    nav = []
+    if page: nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"idea:list:{status}:{page-1}"))
+    if (page + 1) * IDEA_PAGE_SIZE < total: nav.append(InlineKeyboardButton(text="➡️", callback_data=f"idea:list:{status}:{page+1}"))
+    if nav: rows.append(nav)
+    rows.append([InlineKeyboardButton(text="💡 Идеи", callback_data="idea:menu")])
+    await show_screen(callback, f"<b>{IDEA_STATUSES[status]}</b> · {total}" + ("" if ideas else "\n\nПусто."), rows)
+
+async def idea_view_screen(callback: CallbackQuery, idea):
+    uname = f" @{idea['username']}" if idea["username"] else ""
+    body = idea["text"]
+    if len(body) > 3000: body = body[:1500] + "…"
+    text = (f"💡 <b>Идея #{idea['id']}</b> · {IDEA_STATUSES[idea['status']]}\n"
+            f"{escape(idea['user_name'] or '')}{escape(uname)} · <code>{idea['user_id']}</code>\n"
+            f"{idea['created_at']} UTC\n\n{escape(body)}")
+    rows = []
+    if idea["file_id"] or len(idea["text"]) > 3000:
+        rows.append([InlineKeyboardButton(text="🔎 Показать полностью", callback_data=f"idea:full:{idea['id']}")])
+    buttons = {"accepted": "👍 Принять", "done": "✅ Реализована", "rejected": "❌ Отклонить"}
+    rows.extend([[InlineKeyboardButton(text=label, callback_data=f"idea:{key}:{idea['id']}")]
+                 for key, label in buttons.items() if key != idea["status"]])
+    rows.append([InlineKeyboardButton(text="⬅️ К списку", callback_data=f"idea:list:{idea['status']}:0")])
+    await show_screen(callback, text, rows)
+
+@router.callback_query(F.data.startswith("idea:"))
+async def ideas_admin(callback: CallbackQuery, state: FSMContext, bot: Bot):
+    if not is_admin(callback.from_user.id): return await callback.answer("Нет доступа.", show_alert=True)
+    parts = callback.data.split(":")
+    await state.clear()
+    try:
+        action = parts[1]
+        if action == "menu":
+            await ideas_menu_screen(callback)
+        elif action == "list":
+            if parts[2] not in IDEA_STATUSES: raise ValueError(parts[2])
+            await ideas_list_screen(callback, parts[2], int(parts[3]))
+        else:
+            if action not in ("view", "full", *IDEA_NOTICES): raise ValueError(action)
+            idea_id = int(parts[2])
+            found = await db_fetch("SELECT * FROM ideas WHERE id=?", (idea_id,))
+            if not found: return await callback.answer("Не найдено.", show_alert=True)
+            idea = found[0]
+            if action == "view":
+                await idea_view_screen(callback, idea)
+            elif action == "full":
+                if idea["file_id"]:
+                    await getattr(bot, f"send_{idea['content_type']}")(callback.from_user.id, idea["file_id"])
+                if idea["text"]:
+                    await bot.send_message(callback.from_user.id, escape(idea["text"][:4000]))
+            else:
+                async with aiosqlite.connect(DB_PATH) as db:
+                    cur = await db.execute(
+                        "UPDATE ideas SET status=?, admin_id=?, decided_at=CURRENT_TIMESTAMP WHERE id=? AND status!=?",
+                        (action, callback.from_user.id, idea_id, action))
+                    await db.commit()
+                if cur.rowcount:  # повторное нажатие не шлёт уведомление дважды
+                    await audit_admin(callback.from_user.id, f"idea_{action}", idea["user_id"], f"идея #{idea_id}")
+                    try:
+                        await bot.send_message(idea["user_id"], IDEA_NOTICES[action].format(idea_id))
+                    except Exception:
+                        logger.warning("Не удалось уведомить автора идеи #%s", idea_id)
+                await idea_view_screen(callback, (await db_fetch("SELECT * FROM ideas WHERE id=?", (idea_id,)))[0])
+    except (ValueError, IndexError):
+        return await callback.answer("Некорректный запрос.", show_alert=True)
     await callback.answer()
 
 # ---------- Пользовательские вкладки ----------
