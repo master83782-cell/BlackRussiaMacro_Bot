@@ -4,6 +4,7 @@ import csv
 import datetime
 import hashlib
 import io
+import json
 import logging
 import signal
 import sqlite3
@@ -17,6 +18,8 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command, StateFilter
+from aiogram.exceptions import DataNotDictLikeError
+from aiogram.fsm.storage.base import BaseStorage
 from aiogram.types import FSInputFile
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
@@ -79,6 +82,65 @@ except ValueError as exc:
 if not ADMIN_IDS:
     raise RuntimeError("Укажите хотя бы один Telegram ID в ADMIN_IDS в файле .env")
 
+# ---------- Хранилище состояний FSM в SQLite ----------
+FSM_TTL_DAYS = 3
+
+class SQLiteStorage(BaseStorage):
+    """Замена MemoryStorage: после перезапуска бота диалоги продолжаются с того же шага."""
+
+    @staticmethod
+    def _key(key) -> str:
+        parts = (key.bot_id, key.chat_id, key.user_id, key.thread_id or 0, key.destiny,
+                 getattr(key, "business_connection_id", None) or "", int(getattr(key, "is_guest", False)))
+        return ":".join(str(x) for x in parts)
+
+    async def _cleanup(self, db, k):
+        await db.execute("DELETE FROM fsm_storage WHERE key=? AND state IS NULL AND data='{}'", (k,))
+
+    async def set_state(self, key, state=None) -> None:
+        value = state.state if isinstance(state, State) else state
+        k = self._key(key)
+        async with open_db() as db:
+            if value is None:
+                await db.execute("UPDATE fsm_storage SET state=NULL, updated_at=CURRENT_TIMESTAMP WHERE key=?", (k,))
+                await self._cleanup(db, k)
+            else:
+                await db.execute(
+                    "INSERT INTO fsm_storage(key,state) VALUES(?,?) "
+                    "ON CONFLICT(key) DO UPDATE SET state=excluded.state, updated_at=CURRENT_TIMESTAMP", (k, value))
+            await db.commit()
+
+    async def get_state(self, key):
+        async with open_db() as db:
+            async with db.execute("SELECT state FROM fsm_storage WHERE key=?", (self._key(key),)) as cur:
+                row = await cur.fetchone()
+        return row[0] if row else None
+
+    async def set_data(self, key, data) -> None:
+        if not isinstance(data, dict):
+            raise DataNotDictLikeError(f"Data must be a dict or dict-like object, got {type(data).__name__}")
+        k = self._key(key)
+        payload = json.dumps(data, ensure_ascii=False, default=str)
+        async with open_db() as db:
+            await db.execute(
+                "INSERT INTO fsm_storage(key,data) VALUES(?,?) "
+                "ON CONFLICT(key) DO UPDATE SET data=excluded.data, updated_at=CURRENT_TIMESTAMP", (k, payload))
+            await self._cleanup(db, k)
+            await db.commit()
+
+    async def get_data(self, key) -> dict:
+        async with open_db() as db:
+            async with db.execute("SELECT data FROM fsm_storage WHERE key=?", (self._key(key),)) as cur:
+                row = await cur.fetchone()
+        try:
+            return json.loads(row[0]) if row else {}
+        except (TypeError, ValueError):
+            logger.warning("Повреждены данные FSM для ключа %s", key)
+            return {}
+
+    async def close(self) -> None:
+        pass
+
 # ---------- Роли ----------
 ADMIN_CACHE: dict[int, str] = {}
 
@@ -94,7 +156,7 @@ async def load_admins():
                     if row["user_id"] not in ADMIN_IDS:
                         ADMIN_CACHE[row["user_id"]] = row["role"] or "moderator"
     except Exception:
-        pass
+        logger.exception("Не удалось загрузить админов из базы")
 
 def is_admin(user_id: int) -> bool:
     return user_id in ADMIN_CACHE
@@ -367,6 +429,16 @@ async def init_db():
                 decided_at TEXT
             )
         """)
+        # Состояния диалогов (FSM): переживают перезапуск и деплой
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS fsm_storage (
+                key TEXT PRIMARY KEY,
+                state TEXT,
+                data TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await db.execute("DELETE FROM fsm_storage WHERE updated_at < datetime('now', ?)", (f"-{FSM_TTL_DAYS} days",))
 
         async with db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='macros'") as cur:
             old_exists = await cur.fetchone()
@@ -510,6 +582,7 @@ async def is_subscribed(bot: Bot, user_id: int) -> bool:
                 continue
             return False
         except Exception:
+            logger.warning("Не удалось проверить подписку user=%s chat=%s", user_id, chat_id, exc_info=True)
             return False
     return True
 
@@ -1258,9 +1331,14 @@ async def do_broadcast(bot: Bot, from_chat_id: int, message_id: int):
             try:
                 await bot.copy_message(chat_id=uid, from_chat_id=from_chat_id, message_id=message_id)
                 success += 1
-            except Exception: failed += 1
-        except Exception: failed += 1
+            except Exception:
+                failed += 1
+                logger.debug("Рассылка: не доставлено user=%s", uid, exc_info=True)
+        except Exception:
+            failed += 1
+            logger.debug("Рассылка: не доставлено user=%s", uid, exc_info=True)
         await asyncio.sleep(0.05)
+    logger.info("Рассылка завершена: доставлено %s, не доставлено %s", success, failed)
     return success, failed
 
 @router.callback_query(F.data == "adm:broadcast")
@@ -1767,7 +1845,7 @@ async def _refresh_profile(callback: CallbackQuery, target_id: int):
     text, markup = await build_user_profile(target_id)
     if text:
         try: await callback.message.edit_text(text, reply_markup=markup)
-        except: pass
+        except Exception: logger.debug("Не удалось выполнить второстепенное действие", exc_info=True)
 
 @router.callback_query(F.data.startswith("user_ban:"))
 async def user_ban_quick(callback: CallbackQuery, bot: Bot):
@@ -1776,7 +1854,7 @@ async def user_ban_quick(callback: CallbackQuery, bot: Bot):
     if is_admin(target_id): return await callback.answer("Нельзя забанить админа.", show_alert=True)
     await ban_user(target_id, callback.from_user.id)
     try: await bot.send_message(target_id, "⛔ Ваш доступ ограничен.")
-    except: pass
+    except Exception: logger.debug("Не удалось выполнить второстепенное действие", exc_info=True)
     await callback.answer("Забанен.")
     await _refresh_profile(callback, target_id)
 
@@ -1786,7 +1864,7 @@ async def user_unban_quick(callback: CallbackQuery, bot: Bot):
     target_id = int(callback.data.split(":")[1])
     await unban_user(target_id)
     try: await bot.send_message(target_id, "✅ Доступ восстановлен.")
-    except: pass
+    except Exception: logger.debug("Не удалось выполнить второстепенное действие", exc_info=True)
     await callback.answer("Разбанен.")
     await _refresh_profile(callback, target_id)
 
@@ -1843,7 +1921,7 @@ async def user_ban_finish(message: Message, state: FSMContext, bot: Bot):
         await db.execute("INSERT INTO ban_history(user_id,admin_id,action,reason) VALUES(?,?,'ban','')",(target_id,message.from_user.id)); await db.commit()
     await audit_admin(message.from_user.id,"ban",target_id,"permanent")
     try: await bot.send_message(target_id, "⛔ Доступ ограничен.")
-    except: pass
+    except Exception: logger.debug("Не удалось выполнить второстепенное действие", exc_info=True)
     await state.clear()
     await message.answer("🚫 Забанен.", reply_markup=kb_admin(message.from_user.id))
 
@@ -1870,7 +1948,7 @@ async def user_ban_username_finish(message: Message, state: FSMContext, bot: Bot
         await db.execute("INSERT INTO ban_history(user_id,admin_id,action,reason) VALUES(?,?,'ban','')",(target_id,message.from_user.id)); await db.commit()
     await audit_admin(message.from_user.id,"ban",target_id,"permanent")
     try: await bot.send_message(target_id, "⛔ Доступ ограничен.")
-    except: pass
+    except Exception: logger.debug("Не удалось выполнить второстепенное действие", exc_info=True)
     await state.clear()
     await message.answer("🚫 Забанен.", reply_markup=kb_admin(message.from_user.id))
 
@@ -1898,7 +1976,7 @@ async def user_unban_finish(message: Message, state: FSMContext, bot: Bot):
             await db.execute("INSERT INTO ban_history(user_id,admin_id,action) VALUES(?,?,'unban')",(target_id,message.from_user.id)); await db.commit()
         await audit_admin(message.from_user.id,"unban",target_id)
         try: await bot.send_message(target_id,"✅ Доступ восстановлен.")
-        except: pass
+        except Exception: logger.debug("Не удалось выполнить второстепенное действие", exc_info=True)
     await state.clear()
     await message.answer("✅ Разбан выполнен." if changed else "Пользователь не был забанен.",reply_markup=kb_admin(message.from_user.id))
 
@@ -1929,7 +2007,21 @@ async def mass_menu(callback: CallbackQuery):
     await callback.message.answer(f"⚙️ <b>Массовые действия</b>\nЗабанено: {banned_count}\nНеактивных: {inactive_count}", reply_markup=keyboard)
     await callback.answer()
 
+def kb_confirm(yes_data: str, yes_text: str):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=yes_text, callback_data=yes_data)],
+        [InlineKeyboardButton(text="❌ Отмена", callback_data="users:mass")],
+    ])
+
 @router.callback_query(F.data == "mass:unban_all")
+async def mass_unban_all_confirm(callback: CallbackQuery):
+    if not is_superadmin(callback.from_user.id): return await callback.answer("Ошибка.", show_alert=True)
+    count = (await db_fetch("SELECT COUNT(*) FROM banned_users"))[0][0]
+    await callback.message.answer(f"♻️ Разбанить всех ({count})?\nЭто действие нельзя отменить.",
+                                  reply_markup=kb_confirm("mass:unban_all:yes", "✅ Да, разбанить всех"))
+    await callback.answer()
+
+@router.callback_query(F.data == "mass:unban_all:yes")
 async def mass_unban_all(callback: CallbackQuery):
     if not is_superadmin(callback.from_user.id): return await callback.answer("Ошибка.", show_alert=True)
     async with open_db() as db:
@@ -1939,8 +2031,25 @@ async def mass_unban_all(callback: CallbackQuery):
     await callback.answer()
 
 @router.callback_query(F.data == "mass:cleanup")
-async def mass_cleanup(callback: CallbackQuery):
+async def mass_cleanup_confirm(callback: CallbackQuery):
     if not is_superadmin(callback.from_user.id): return await callback.answer("Ошибка.", show_alert=True)
+    count = (await db_fetch("SELECT COUNT(*) FROM users WHERE last_seen < datetime('now', '-30 days')"))[0][0]
+    await callback.message.answer(
+        f"🗑 Удалить неактивных 30д+ ({count})?\nЭто действие нельзя отменить. Перед удалением бот отправит резервную копию базы.",
+        reply_markup=kb_confirm("mass:cleanup:yes", "✅ Да, удалить"))
+    await callback.answer()
+
+@router.callback_query(F.data == "mass:cleanup:yes")
+async def mass_cleanup(callback: CallbackQuery, bot: Bot):
+    if not is_superadmin(callback.from_user.id): return await callback.answer("Ошибка.", show_alert=True)
+    await callback.answer("⏳ Делаю резервную копию…")
+    try:
+        saved = await send_backup(bot, force=True)
+    except Exception:
+        logger.exception("Резервная копия перед очисткой не создана")
+        saved = False
+    if not saved:
+        return await callback.message.answer("❌ Не удалось сделать резервную копию, очистка отменена. Проверьте логи или попробуйте /backup.")
     admin_ids = list(ADMIN_CACHE.keys())
     async with open_db() as db:
         if admin_ids:
@@ -1950,7 +2059,6 @@ async def mass_cleanup(callback: CallbackQuery):
             await db.execute("DELETE FROM users WHERE last_seen < datetime('now', '-30 days')")
         await db.commit()
     await callback.message.answer("✅ Неактивные удалены.", reply_markup=kb_admin(callback.from_user.id))
-    await callback.answer()
 
 @router.callback_query(F.data == "mass:export")
 async def mass_export(callback: CallbackQuery, bot: Bot):
@@ -2203,7 +2311,7 @@ async def tempban_finish(m:Message,state:FSMContext,bot:Bot):
         await db.execute("INSERT INTO admin_actions(admin_id,action,target_user_id,details) VALUES(?,?,?,?)",(m.from_user.id,"ban",uid,"навсегда" if days==0 else f"{days} дней; {reason}"))
         await db.commit()
     try: await bot.send_message(uid,"⛔ Доступ к боту ограничен."+ (f" Причина: {escape(reason)}" if reason else "") + (f" Срок: {days} дн." if days else " Бан бессрочный."))
-    except: pass
+    except Exception: logger.debug("Не удалось выполнить второстепенное действие", exc_info=True)
     await state.clear()
     await m.answer("🚫 Бан применён: "+("навсегда." if days==0 else f"на {days} дн."),reply_markup=kb_admin(m.from_user.id))
 
@@ -2345,6 +2453,7 @@ async def send_backup(bot: Bot, force: bool = False) -> bool:
         try: await bot.unpin_chat_message(BACKUP_CHAT_ID, old)
         except Exception: pass
     backup_state.update(hash=digest, msg_id=msg.message_id)
+    logger.info("Резервная копия отправлена (%s байт)", size)
     return True
 
 async def restore_if_missing(bot: Bot):
@@ -2369,6 +2478,7 @@ async def restore_if_missing(bot: Bot):
             raise RuntimeError("копия повреждена или пуста")
         os.replace(tmp, DB_PATH)
         backup_state["msg_id"] = pinned.message_id
+        logger.info("База восстановлена из резервной копии: %s", pinned.caption)
         print("База восстановлена из резервной копии.")
         try:
             await bot.send_message(BACKUP_CHAT_ID, f"♻️ База восстановлена из резервной копии ({escape(pinned.caption)}).")
@@ -2397,11 +2507,15 @@ async def cmd_backup(message: Message, bot: Bot):
     await message.answer("✅ Копия отправлена и закреплена." if sent else "Копия не отправлена, подробности в логах.")
 
 async def main():
+    logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(),
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("aiogram.event").setLevel(logging.WARNING)  # без строки на каждый апдейт
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     await restore_if_missing(bot)
     await init_db()
     await load_admins()
-    dp = Dispatcher()
+    logger.info("База готова, админов: %s", len(ADMIN_CACHE))
+    dp = Dispatcher(storage=SQLiteStorage())
     router.message.outer_middleware(BanMiddleware())
     router.callback_query.outer_middleware(BanMiddleware())
     dp.include_router(router)
