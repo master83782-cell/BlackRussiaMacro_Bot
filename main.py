@@ -1,8 +1,13 @@
 import asyncio
 import os
 import csv
+import datetime
+import hashlib
 import io
 import logging
+import signal
+import sqlite3
+import tempfile
 from html import escape
 from aiohttp import web  # ДОБАВЛЕНО для работы веб-сервера на Render
 
@@ -12,6 +17,7 @@ from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command, StateFilter
+from aiogram.types import FSInputFile
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import (
@@ -26,6 +32,42 @@ ADMIN_IDS_TEXT = os.getenv("ADMIN_IDS", "").strip()
 if not ADMIN_IDS_TEXT:
     ADMIN_IDS_TEXT = os.getenv("ADMIN_ID", "").strip()
 DB_PATH = os.getenv("DB_PATH", "bot.db")
+
+# ---------- Доступ к SQLite ----------
+# Раньше каждое обращение к базе открывало своё соединение с таймаутом 5 секунд и
+# synchronous=FULL (NORMAL ставился только в init_db). Под нагрузкой десятки задач
+# одновременно пытались писать, SQLite не выстраивает их в очередь, и часть из них
+# получала "database is locked". Теперь все обращения идут по одной очереди (DB_LOCK),
+# а каждое соединение настроено одинаково.
+DB_BUSY_TIMEOUT_SEC = 30
+DB_LOCK = asyncio.Lock()
+
+class _TunedConnection(sqlite3.Connection):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.execute(f"PRAGMA busy_timeout={DB_BUSY_TIMEOUT_SEC * 1000}")
+        self.execute("PRAGMA synchronous=NORMAL")
+
+def raw_connect():
+    """Соединение без очереди: только для кода, который уже внутри open_db()."""
+    return aiosqlite.connect(DB_PATH, timeout=DB_BUSY_TIMEOUT_SEC, factory=_TunedConnection)
+
+class open_db:
+    """Замена aiosqlite.connect(DB_PATH): async with open_db() as db: ..."""
+    async def __aenter__(self):
+        await DB_LOCK.acquire()
+        try:
+            self._conn = raw_connect()
+            return await self._conn
+        except BaseException:
+            DB_LOCK.release()
+            raise
+
+    async def __aexit__(self, exc_type, exc, tb):
+        try:
+            await self._conn.close()
+        finally:
+            DB_LOCK.release()
 
 if not BOT_TOKEN:
     raise RuntimeError("Укажите BOT_TOKEN в файле .env")
@@ -45,7 +87,7 @@ async def load_admins():
     for uid in ADMIN_IDS:
         ADMIN_CACHE[uid] = "superadmin"
     try:
-        async with aiosqlite.connect(DB_PATH) as db:
+        async with open_db() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute("SELECT user_id, role FROM admins") as cur:
                 for row in await cur.fetchall():
@@ -184,8 +226,11 @@ def kb_tab_categories(kind: str):
     ] + [[InlineKeyboardButton(text="🏠 Главное меню", callback_data="home")]])
 
 async def init_db():
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("PRAGMA journal_mode=WAL")
+    async with open_db() as db:
+        async with db.execute("PRAGMA journal_mode=WAL") as cur:
+            mode = (await cur.fetchone())[0]
+        if str(mode).lower() != "wal":
+            logger.warning("SQLite не включил WAL (режим %s): запись будет медленнее", mode)
         await db.execute("PRAGMA synchronous=NORMAL")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS users (
@@ -331,7 +376,7 @@ async def init_db():
             if items_count == 0:
                 async with db.execute("PRAGMA table_info(macros)") as cur:
                     cols = [row[1] for row in await cur.fetchall()]
-                old_db = await aiosqlite.connect(DB_PATH)
+                old_db = await raw_connect()
                 try:
                     old_db.row_factory = aiosqlite.Row
                     async with old_db.execute("SELECT * FROM macros") as cur:
@@ -363,7 +408,7 @@ async def init_db():
         await db.commit()
 
 async def record_user(user):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         await db.execute(
             """INSERT INTO users(user_id, username, first_name, last_seen)
                VALUES(?,?,?,CURRENT_TIMESTAMP)
@@ -376,13 +421,13 @@ async def record_user(user):
         await db.commit()
 
 async def get_ban_info(user_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM banned_users WHERE user_id=?", (user_id,)) as cur:
             return await cur.fetchone()
 
 async def ban_user(user_id: int, admin_id: int, reason: str = ""):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         await db.execute(
             "INSERT INTO banned_users(user_id, reason, banned_by) VALUES(?,?,?) "
             "ON CONFLICT(user_id) DO UPDATE SET reason=excluded.reason, banned_by=excluded.banned_by, banned_at=CURRENT_TIMESTAMP",
@@ -391,7 +436,7 @@ async def ban_user(user_id: int, admin_id: int, reason: str = ""):
         await db.commit()
 
 async def unban_user(user_id: int) -> bool:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         cur = await db.execute("DELETE FROM banned_users WHERE user_id=?", (user_id,))
         await db.commit()
         return cur.rowcount > 0
@@ -418,14 +463,14 @@ class BanMiddleware(BaseMiddleware):
                 if t == "/start": action = "Запуск бота"
                 elif t in [k["reply"] for k in KINDS.values()]: action = f"Раздел: {t}"
             if action and not is_admin(user.id):
-                async with aiosqlite.connect(DB_PATH) as db:
+                async with open_db() as db:
                     await db.execute("INSERT INTO user_events(user_id,event_type,details) VALUES(?,?,?)",
                                      (user.id, "click", action[:500]))
                     await db.commit()
             if not is_admin(user.id):
                 ban = await get_ban_info(user.id)
                 if ban and ban["expires_at"]:
-                    async with aiosqlite.connect(DB_PATH) as db:
+                    async with open_db() as db:
                         await db.execute("DELETE FROM banned_users WHERE user_id=? AND expires_at <= CURRENT_TIMESTAMP",(user.id,))
                         await db.commit()
                     ban = await get_ban_info(user.id)
@@ -438,7 +483,7 @@ class BanMiddleware(BaseMiddleware):
         return await handler(event, data)
 
 async def get_active_channels():
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM channels WHERE active=1 ORDER BY id") as cur:
             return await cur.fetchall()
@@ -478,7 +523,7 @@ async def prompt_subscription(target):
 
 # ---------- items ----------
 async def add_item(kind, category, title, description, content, guide, video_file_id, apk_file_id, file_name=None):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         await db.execute(
             "INSERT INTO items(kind,category,title,description,content,guide,video_file_id,apk_file_id,file_name) VALUES(?,?,?,?,?,?,?,?,?)",
             (kind, category or "", title, description or "", content or "", guide or "", video_file_id, apk_file_id, file_name),
@@ -486,13 +531,13 @@ async def add_item(kind, category, title, description, content, guide, video_fil
         await db.commit()
 
 async def get_item(item_id):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM items WHERE id=?", (item_id,)) as cur:
             return await cur.fetchone()
 
 async def list_items(kind, category=None):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         db.row_factory = aiosqlite.Row
         if category:
             q = "SELECT * FROM items WHERE kind=? AND category=? ORDER BY id DESC"
@@ -536,7 +581,7 @@ async def send_item_view(bot: Bot, chat_id: int, item_id: int):
         await bot.send_message(chat_id, "Элемент не найден.")
         return
     kind = item["kind"]
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         await db.execute("INSERT INTO user_events(user_id,event_type,item_id,details) VALUES(?,?,?,?)",(chat_id,"download",item_id,item["title"]))
         await db.execute("INSERT INTO user_events(user_id,event_type,item_id,details) VALUES(?,?,?,?)",(chat_id,"open_item",item_id,f"Открыл материал: {item['title']}"))
         await db.commit()
@@ -654,7 +699,7 @@ def message_parts(message: Message):
     return ctype, file_id, text
 
 async def db_fetch(sql, args=()):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(sql, args) as cur:
             return await cur.fetchall()
@@ -679,7 +724,7 @@ async def insert_support_message(db, ticket_id, direction, sender_id, message, t
 
 async def save_user_message(message: Message) -> int:
     user = message.from_user
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         # OR IGNORE: уникальный индекс не даст создать второе открытое обращение
         # WHERE NOT EXISTS: чтобы номера обращений не пропускались
         await db.execute(
@@ -696,7 +741,7 @@ async def save_user_message(message: Message) -> int:
     return ticket_id
 
 async def save_admin_reply(ticket_id: int, admin_id: int, message: Message, text=None):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         await insert_support_message(db, ticket_id, "out", admin_id, message, text)
         await db.execute(
             "UPDATE support_tickets SET status=CASE WHEN status='closed' THEN status ELSE 'in_progress' END, "
@@ -962,7 +1007,7 @@ async def support_admin(callback: CallbackQuery, state: FSMContext, bot: Bot):
             "reopen": "UPDATE support_tickets SET status='in_progress', closed_at=NULL WHERE id=? AND status='closed'",
         }[action]
         try:
-            async with aiosqlite.connect(DB_PATH) as db:
+            async with open_db() as db:
                 await db.execute(sql, (target,))
                 await db.commit()
         except aiosqlite.IntegrityError:
@@ -1014,7 +1059,7 @@ async def idea_send(message: Message, state: FSMContext, bot: Bot):
     if ctype != "text" and ctype not in SUPPORT_MEDIA:
         return await message.answer("Отправь идею текстом, фото, видео или файлом.")
     user = message.from_user
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         cur = await db.execute(
             "INSERT INTO ideas(user_id,user_name,username,text,content_type,file_id) VALUES(?,?,?,?,?,?)",
             (user.id, user.full_name, user.username, body, ctype, file_id))
@@ -1086,7 +1131,7 @@ async def ideas_admin(callback: CallbackQuery, state: FSMContext, bot: Bot):
                 if idea["text"]:
                     await bot.send_message(callback.from_user.id, escape(idea["text"][:4000]))
             else:
-                async with aiosqlite.connect(DB_PATH) as db:
+                async with open_db() as db:
                     cur = await db.execute(
                         "UPDATE ideas SET status=?, admin_id=?, decided_at=CURRENT_TIMESTAMP WHERE id=? AND status!=?",
                         (action, callback.from_user.id, idea_id, action))
@@ -1161,7 +1206,7 @@ async def admin_open(callback: CallbackQuery, state: FSMContext):
 async def restore_files(callback: CallbackQuery):
     if not is_superadmin(callback.from_user.id): return await callback.answer("Ошибка.", show_alert=True)
     await callback.answer("⏳ Ищу файлы…")
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='macros'") as cur:
             if not await cur.fetchone(): return await callback.message.answer("Старая таблица 'macros' не найдена.")
         async with db.execute("PRAGMA table_info(macros)") as cur:
@@ -1170,7 +1215,7 @@ async def restore_files(callback: CallbackQuery):
         has_tut = "tutorial_file_id" in cols
         if not has_apk and not has_tut: return await callback.message.answer("В старой таблице нет колонок для видео или APK.")
         
-        old_db = await aiosqlite.connect(DB_PATH)
+        old_db = await raw_connect()
         old_db.row_factory = aiosqlite.Row
         q = "SELECT title, "
         if has_tut: q += "tutorial_file_id, "
@@ -1199,7 +1244,7 @@ async def admin_kind(callback: CallbackQuery, state: FSMContext):
 
 # ---------- Рассылка ----------
 async def do_broadcast(bot: Bot, from_chat_id: int, message_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT user_id FROM users") as cur:
             user_ids = [row[0] for row in await cur.fetchall()]
     success = 0
@@ -1230,7 +1275,7 @@ async def broadcast_start(callback: CallbackQuery, state: FSMContext):
 async def broadcast_preview(message: Message, state: FSMContext):
     if not is_superadmin(message.from_user.id): return await state.clear()
     await state.update_data(broadcast_chat_id=message.chat.id, broadcast_message_id=message.message_id)
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT COUNT(*) FROM users") as cur: total = (await cur.fetchone())[0]
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text=f"✅ Отправить {total} пользователям", callback_data="broadcast:confirm")],
@@ -1441,7 +1486,7 @@ async def delete_item(callback: CallbackQuery):
     item_id = int(callback.data.split(":")[1])
     item = await get_item(item_id)
     if not item: return await callback.answer("Не найдено.", show_alert=True)
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         await db.execute("DELETE FROM items WHERE id=?", (item_id,))
         await db.commit()
     await callback.message.answer(f"✅ Удалено #{item_id}.", reply_markup=kb_admin_kind(item["kind"]))
@@ -1503,7 +1548,7 @@ async def edit_value_video(message: Message, state: FSMContext):
     if not is_admin(message.from_user.id): return await state.clear()
     data = await state.get_data()
     if data.get("edit_field") != "video": return await message.answer("Для выбранного поля отправь текст.")
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         await db.execute("UPDATE items SET video_file_id=? WHERE id=?", (message.video.file_id, data["edit_item_id"]))
         await db.commit()
     kind = data["edit_kind"]
@@ -1521,12 +1566,12 @@ async def edit_value_document(message: Message, state: FSMContext):
     if field == "apk":
         extensions = allowed_extensions(data.get("edit_kind"))
         if not (doc.file_name or "").lower().endswith(extensions): return await message.answer(f"Нужен файл {', '.join(extensions)}.")
-        async with aiosqlite.connect(DB_PATH) as db:
+        async with open_db() as db:
             await db.execute("UPDATE items SET apk_file_id=?, file_name=? WHERE id=?", (doc.file_id, doc.file_name, item_id))
             await db.commit()
     elif field == "video":
         if not ((doc.mime_type or "").startswith("video/") or (doc.file_name or "").lower().endswith((".mp4", ".mov", ".m4v", ".webm"))): return await message.answer("Нужен видео-файл.")
-        async with aiosqlite.connect(DB_PATH) as db:
+        async with open_db() as db:
             await db.execute("UPDATE items SET video_file_id=? WHERE id=?", (doc.file_id, item_id))
             await db.commit()
     else:
@@ -1548,7 +1593,7 @@ async def edit_value(message: Message, state: FSMContext):
     if field in ("video", "apk"):
         if value == "/skip":
             col = "video_file_id" if field == "video" else "apk_file_id"
-            async with aiosqlite.connect(DB_PATH) as db:
+            async with open_db() as db:
                 await db.execute(f"UPDATE items SET {col}=NULL WHERE id=?", (item_id,))
                 if field == "apk":
                     await db.execute("UPDATE items SET file_name=NULL WHERE id=?", (item_id,))
@@ -1561,7 +1606,7 @@ async def edit_value(message: Message, state: FSMContext):
         
     if field not in {"title", "description", "content", "guide"} or not value:
         return await message.answer("Отправь непустой текст.")
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         await db.execute(f"UPDATE items SET {field}=? WHERE id=?", (value, item_id))
         await db.commit()
     await state.clear()
@@ -1571,7 +1616,7 @@ async def edit_value(message: Message, state: FSMContext):
 @router.callback_query(F.data == "adm:channels")
 async def channels_menu(callback: CallbackQuery):
     if not is_superadmin(callback.from_user.id): return await callback.answer("Только для суперадминов.", show_alert=True)
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM channels ORDER BY id") as cur:
             channels = await cur.fetchall()
@@ -1609,7 +1654,7 @@ async def check_channel_perms(callback: CallbackQuery, bot: Bot):
 async def toggle_channel(callback: CallbackQuery):
     if not is_superadmin(callback.from_user.id): return await callback.answer("Ошибка.", show_alert=True)
     channel_id = int(callback.data.split(":")[1])
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         await db.execute("UPDATE channels SET active=CASE WHEN active=1 THEN 0 ELSE 1 END WHERE id=?", (channel_id,))
         await db.commit()
     await callback.answer("Статус канала изменён.")
@@ -1643,7 +1688,7 @@ async def channel_add_url(message: Message, state: FSMContext):
     url = (message.text or "").strip()
     if not url.startswith("https://t.me/"): return await message.answer("Нужна ссылка формата https://t.me/...")
     data = await state.get_data()
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         await db.execute("INSERT INTO channels(title,chat_id,url,active) VALUES(?,?,?,1)", (data["title"], data["chat_id"], url))
         await db.commit()
     await state.clear()
@@ -1652,7 +1697,7 @@ async def channel_add_url(message: Message, state: FSMContext):
 @router.callback_query(F.data == "ch:delete_list")
 async def channel_delete_list(callback: CallbackQuery):
     if not is_superadmin(callback.from_user.id): return await callback.answer("Ошибка.", show_alert=True)
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT id,title FROM channels ORDER BY id") as cur: rows = await cur.fetchall()
     buttons = [[InlineKeyboardButton(text=f"🗑 #{r['id']} {r['title']}"[:60], callback_data=f"delch:{r['id']}")] for r in rows]
@@ -1664,7 +1709,7 @@ async def channel_delete_list(callback: CallbackQuery):
 async def channel_delete(callback: CallbackQuery):
     if not is_superadmin(callback.from_user.id): return await callback.answer("Ошибка.", show_alert=True)
     channel_id = int(callback.data.split(":")[1])
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         await db.execute("DELETE FROM channels WHERE id=?", (channel_id,))
         await db.commit()
     await callback.answer("Канал удалён.")
@@ -1691,7 +1736,7 @@ async def users_menu(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 async def build_user_profile(target_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM users WHERE user_id=?", (target_id,)) as cur: user = await cur.fetchone()
         async with db.execute("SELECT * FROM banned_users WHERE user_id=?", (target_id,)) as cur: ban = await cur.fetchone()
@@ -1771,7 +1816,7 @@ async def user_msg_send(message: Message, state: FSMContext, bot: Bot):
 @router.callback_query(F.data == "users:list")
 async def users_list(callback: CallbackQuery):
     if not is_superadmin(callback.from_user.id): return await callback.answer("Ошибка.", show_alert=True)
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT user_id, username, first_name FROM users ORDER BY joined_at DESC LIMIT 20") as cur: rows = await cur.fetchall()
     buttons = [[InlineKeyboardButton(text=f"👤 {r['first_name'] or '—'} (@{r['username'] or '—'})"[:60], callback_data=f"user_profile:{r['user_id']}")] for r in rows]
@@ -1794,7 +1839,7 @@ async def user_ban_finish(message: Message, state: FSMContext, bot: Bot):
     except: return await message.answer("Нужен ID.")
     if is_admin(target_id): return await message.answer("Нельзя забанить админа.")
     await ban_user(target_id, message.from_user.id)
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         await db.execute("INSERT INTO ban_history(user_id,admin_id,action,reason) VALUES(?,?,'ban','')",(target_id,message.from_user.id)); await db.commit()
     await audit_admin(message.from_user.id,"ban",target_id,"permanent")
     try: await bot.send_message(target_id, "⛔ Доступ ограничен.")
@@ -1814,14 +1859,14 @@ async def user_ban_username_start(callback: CallbackQuery, state: FSMContext):
 async def user_ban_username_finish(message: Message, state: FSMContext, bot: Bot):
     if not is_superadmin(message.from_user.id): return await state.clear()
     username = (message.text or "").strip().lstrip("@")
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT user_id FROM users WHERE username=?", (username,)) as cur: row = await cur.fetchone()
     if not row: return await message.answer("Не найден.")
     target_id = row["user_id"]
     if is_admin(target_id): return await message.answer("Нельзя забанить админа.")
     await ban_user(target_id, message.from_user.id)
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         await db.execute("INSERT INTO ban_history(user_id,admin_id,action,reason) VALUES(?,?,'ban','')",(target_id,message.from_user.id)); await db.commit()
     await audit_admin(message.from_user.id,"ban",target_id,"permanent")
     try: await bot.send_message(target_id, "⛔ Доступ ограничен.")
@@ -1843,13 +1888,13 @@ async def user_unban_finish(message: Message, state: FSMContext, bot: Bot):
     raw=(message.text or "").strip()
     if raw.lstrip("@").isdigit(): target_id=int(raw)
     else:
-        async with aiosqlite.connect(DB_PATH) as db:
+        async with open_db() as db:
             async with db.execute("SELECT user_id FROM users WHERE LOWER(username)=LOWER(?)",(raw.lstrip("@"),)) as cur: found=await cur.fetchone()
         if not found: return await message.answer("Пользователь не найден.")
         target_id=found[0]
     changed=await unban_user(target_id)
     if changed:
-        async with aiosqlite.connect(DB_PATH) as db:
+        async with open_db() as db:
             await db.execute("INSERT INTO ban_history(user_id,admin_id,action) VALUES(?,?,'unban')",(target_id,message.from_user.id)); await db.commit()
         await audit_admin(message.from_user.id,"unban",target_id)
         try: await bot.send_message(target_id,"✅ Доступ восстановлен.")
@@ -1860,7 +1905,7 @@ async def user_unban_finish(message: Message, state: FSMContext, bot: Bot):
 @router.callback_query(F.data == "users:banned")
 async def banned_users_list(callback: CallbackQuery):
     if not is_superadmin(callback.from_user.id): return await callback.answer("Ошибка.", show_alert=True)
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT user_id, reason, banned_at FROM banned_users ORDER BY banned_at DESC LIMIT 50") as cur: rows = await cur.fetchall()
     if not rows: return await callback.message.answer("Пусто.")
@@ -1872,7 +1917,7 @@ async def banned_users_list(callback: CallbackQuery):
 @router.callback_query(F.data == "users:mass")
 async def mass_menu(callback: CallbackQuery):
     if not is_superadmin(callback.from_user.id): return await callback.answer("Ошибка.", show_alert=True)
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT COUNT(*) FROM banned_users") as cur: banned_count = (await cur.fetchone())[0]
         async with db.execute("SELECT COUNT(*) FROM users WHERE last_seen < datetime('now', '-30 days')") as cur: inactive_count = (await cur.fetchone())[0]
     keyboard = InlineKeyboardMarkup(inline_keyboard=[
@@ -1887,7 +1932,7 @@ async def mass_menu(callback: CallbackQuery):
 @router.callback_query(F.data == "mass:unban_all")
 async def mass_unban_all(callback: CallbackQuery):
     if not is_superadmin(callback.from_user.id): return await callback.answer("Ошибка.", show_alert=True)
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         await db.execute("DELETE FROM banned_users")
         await db.commit()
     await callback.message.answer("✅ Все разбанены.", reply_markup=kb_admin(callback.from_user.id))
@@ -1897,7 +1942,7 @@ async def mass_unban_all(callback: CallbackQuery):
 async def mass_cleanup(callback: CallbackQuery):
     if not is_superadmin(callback.from_user.id): return await callback.answer("Ошибка.", show_alert=True)
     admin_ids = list(ADMIN_CACHE.keys())
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         if admin_ids:
             ph = ",".join("?" for _ in admin_ids)
             await db.execute(f"DELETE FROM users WHERE last_seen < datetime('now', '-30 days') AND user_id NOT IN ({ph})", admin_ids)
@@ -1912,7 +1957,7 @@ async def mass_export(callback: CallbackQuery, bot: Bot):
     if not is_superadmin(callback.from_user.id):
         return await callback.answer("Только для суперадмина.", show_alert=True)
     await callback.answer("⏳ Формирую CSV…")
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("""
             SELECT u.user_id,u.username,u.first_name,u.joined_at,u.last_seen,
@@ -1936,12 +1981,12 @@ async def mass_export(callback: CallbackQuery, bot: Bot):
 
 
 async def audit_admin(admin_id, action, target_id=None, details=""):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         await db.execute("INSERT INTO admin_actions(admin_id,action,target_user_id,details) VALUES(?,?,?,?)",(admin_id,action,target_id,details))
         await db.commit()
 
 async def fetch_users(offset=0, search=None):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         db.row_factory=aiosqlite.Row
         if search:
             q="%"+search.lstrip("@").lower()+"%"
@@ -1972,7 +2017,7 @@ def users_markup(rows,offset,total):
 @router.callback_query(F.data=="ux:dashboard")
 async def pro_dashboard(c:CallbackQuery):
     if not is_superadmin(c.from_user.id): return await c.answer("Нет доступа",show_alert=True)
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async def n(sql):
             async with db.execute(sql) as cur: return (await cur.fetchone())[0]
         total=await n("SELECT COUNT(*) FROM users")
@@ -1999,7 +2044,7 @@ async def pro_dashboard(c:CallbackQuery):
 @router.callback_query(F.data=="ux:analytics")
 async def pro_analytics(c:CallbackQuery):
     if not is_superadmin(c.from_user.id): return await c.answer("Нет доступа",show_alert=True)
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         lines=[]
         for label,period in [("24ч","1 day"),("7д","7 days"),("30д","30 days")]:
             async with db.execute(f"SELECT COUNT(*) FROM users WHERE last_seen>=datetime('now','-{period}')") as cur: active=(await cur.fetchone())[0]
@@ -2042,7 +2087,7 @@ async def pro_user_list(c:CallbackQuery):
 async def pro_user_profile(c:CallbackQuery):
     if not is_superadmin(c.from_user.id): return await c.answer("Нет доступа",show_alert=True)
     uid=int(c.data.rsplit(":",1)[1])
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         db.row_factory=aiosqlite.Row
         async with db.execute("SELECT * FROM users WHERE user_id=?",(uid,)) as cur: u=await cur.fetchone()
         if not u: return await c.answer("Пользователь не найден",show_alert=True)
@@ -2070,7 +2115,7 @@ async def pro_user_history(c: CallbackQuery):
         uid, off = int(uid_s), max(0, int(off_s))
     except (ValueError, TypeError):
         return await c.answer("Некорректный запрос", show_alert=True)
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT event_type,details,created_at FROM user_events WHERE user_id=? ORDER BY id DESC LIMIT 20 OFFSET ?", (uid, off)) as cur:
             events = await cur.fetchall()
@@ -2091,7 +2136,7 @@ async def pro_user_history(c: CallbackQuery):
 async def pro_banned(c:CallbackQuery):
     if not is_superadmin(c.from_user.id): return await c.answer("Нет доступа",show_alert=True)
     off=int(c.data.rsplit(":",1)[1])
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         db.row_factory=aiosqlite.Row
         async with db.execute("SELECT b.*,u.username,u.first_name FROM banned_users b LEFT JOIN users u ON u.user_id=b.user_id ORDER BY b.banned_at DESC LIMIT 12 OFFSET ?",(off,)) as cur: rows=await cur.fetchall()
         async with db.execute("SELECT COUNT(*) FROM banned_users") as cur: total=(await cur.fetchone())[0]
@@ -2115,7 +2160,7 @@ async def pro_unban_start(c:CallbackQuery,state:FSMContext):
 @router.callback_query(F.data=="ux:logs")
 async def pro_logs(c:CallbackQuery):
     if not is_superadmin(c.from_user.id): return await c.answer("Нет доступа",show_alert=True)
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         db.row_factory=aiosqlite.Row
         async with db.execute("SELECT * FROM admin_actions ORDER BY id DESC LIMIT 15") as cur: acts=await cur.fetchall()
         async with db.execute("SELECT * FROM ban_history ORDER BY id DESC LIMIT 15") as cur: bans=await cur.fetchall()
@@ -2149,7 +2194,7 @@ async def tempban_finish(m:Message,state:FSMContext,bot:Bot):
     if days<0 or days>36500: return await m.answer("Срок должен быть от 0 до 36500 дней.")
     data=await state.get_data(); uid=data["tempban_user"]; reason=data.get("tempban_reason","")
     expires_expr=None if days==0 else f"+{days} days"
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         if days:
             await db.execute("INSERT INTO banned_users(user_id,reason,banned_by,expires_at) VALUES(?,?,?,datetime('now',?)) ON CONFLICT(user_id) DO UPDATE SET reason=excluded.reason,banned_by=excluded.banned_by,banned_at=CURRENT_TIMESTAMP,expires_at=excluded.expires_at",(uid,reason,m.from_user.id,expires_expr))
         else:
@@ -2168,7 +2213,7 @@ async def admins_menu(callback: CallbackQuery):
     if not is_superadmin(callback.from_user.id): return await callback.answer("Ошибка.", show_alert=True)
     lines = ["🔑 <b>Администраторы</b>\n\nИз .env:"]
     for uid in ADMIN_IDS: lines.append(f"👑 <code>{uid}</code> — superadmin")
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM admins") as cur: db_admins = await cur.fetchall()
     if db_admins:
@@ -2206,7 +2251,7 @@ async def admin_add_role_finish(callback: CallbackQuery, state: FSMContext):
     if not is_superadmin(callback.from_user.id): return await callback.answer("Ошибка.", show_alert=True)
     role = callback.data.split(":")[1]
     target_id = (await state.get_data()).get("new_admin_id")
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         await db.execute("INSERT OR REPLACE INTO admins(user_id, role, added_by) VALUES(?,?,?)", (target_id, role, callback.from_user.id))
         await db.commit()
     await load_admins()
@@ -2219,7 +2264,7 @@ async def admin_remove(callback: CallbackQuery):
     if not is_superadmin(callback.from_user.id): return await callback.answer("Ошибка.", show_alert=True)
     target_id = int(callback.data.split(":")[2])
     if target_id in ADMIN_IDS: return await callback.answer("Нельзя удалить из .env.", show_alert=True)
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         await db.execute("DELETE FROM admins WHERE user_id=?", (target_id,))
         await db.commit()
     await load_admins()
@@ -2230,7 +2275,7 @@ async def admin_remove(callback: CallbackQuery):
 @router.callback_query(F.data == "adm:stats")
 async def stats(callback: CallbackQuery):
     if not is_admin(callback.from_user.id): return await callback.answer("Ошибка.", show_alert=True)
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with open_db() as db:
         async with db.execute("SELECT COUNT(*) FROM users") as cur: users = (await cur.fetchone())[0]
         async with db.execute("SELECT COUNT(*) FROM items WHERE kind='macro'") as cur: macros = (await cur.fetchone())[0]
         async with db.execute("SELECT COUNT(*) FROM items WHERE kind='app'") as cur: apps = (await cur.fetchone())[0]
@@ -2244,10 +2289,118 @@ async def stats(callback: CallbackQuery):
     await callback.answer()
 
 # ---------- ЗАПУСК ----------
+# ---------- Резервная копия базы в Telegram ----------
+# На Render без постоянного диска файлы пропадают при каждом деплое.
+# Бот шлёт копию базы в личку первому админу из ADMIN_IDS (или BACKUP_CHAT_ID),
+# закрепляет её и при пустом старте восстанавливает базу из закреплённой копии.
+BACKUP_NAME = "bot_backup.db"
+BACKUP_TAG = "#botbackup"
+BACKUP_MAX_BYTES = 49 * 1024 * 1024
+BACKUP_INTERVAL_SEC = max(1, int(os.getenv("BACKUP_INTERVAL_MIN", "5") or 5)) * 60
+BACKUP_CHAT_ID = int(os.getenv("BACKUP_CHAT_ID", "").strip() or ADMIN_IDS_TEXT.split(",")[0].strip())
+backup_state = {"hash": None, "msg_id": None, "enabled": True}
+
+def _snapshot_sync(path: str):
+    src = sqlite3.connect(DB_PATH, timeout=DB_BUSY_TIMEOUT_SEC)
+    dst = sqlite3.connect(path)
+    try:
+        src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+
+def _db_has_data(path: str) -> bool:
+    if not os.path.exists(path): return False
+    try:
+        con = sqlite3.connect(path)
+        try:
+            return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='items'").fetchone() is not None
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return False
+
+async def send_backup(bot: Bot, force: bool = False) -> bool:
+    """True, если копия отправлена. Без изменений в базе повторно не шлёт."""
+    if not backup_state["enabled"]:
+        logger.warning("Резервные копии отключены: восстановление не удалось, чтобы не затереть старую копию.")
+        return False
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, BACKUP_NAME)
+        await asyncio.to_thread(_snapshot_sync, path)
+        size = os.path.getsize(path)
+        if size > BACKUP_MAX_BYTES:
+            logger.warning("База %s байт больше лимита Telegram, копия не отправлена", size)
+            return False
+        with open(path, "rb") as f:
+            digest = hashlib.sha256(f.read()).hexdigest()
+        if not force and digest == backup_state["hash"]:
+            return False
+        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        msg = await bot.send_document(BACKUP_CHAT_ID, FSInputFile(path, filename=BACKUP_NAME),
+                                      caption=f"{BACKUP_TAG} {stamp}", disable_notification=True)
+    await bot.pin_chat_message(BACKUP_CHAT_ID, msg.message_id, disable_notification=True)
+    old = backup_state["msg_id"]
+    if old and old != msg.message_id:
+        try: await bot.unpin_chat_message(BACKUP_CHAT_ID, old)
+        except Exception: pass
+    backup_state.update(hash=digest, msg_id=msg.message_id)
+    return True
+
+async def restore_if_missing(bot: Bot):
+    if _db_has_data(DB_PATH): return
+    try:
+        chat = await bot.get_chat(BACKUP_CHAT_ID)
+        pinned = chat.pinned_message
+        if not (pinned and getattr(pinned, "document", None) and pinned.document.file_name == BACKUP_NAME
+                and (pinned.caption or "").startswith(BACKUP_TAG)):
+            print("Резервная копия не найдена: стартуем с чистой базой.")
+            return
+        folder = os.path.dirname(os.path.abspath(DB_PATH))
+        os.makedirs(folder, exist_ok=True)
+        tmp = DB_PATH + ".restore"
+        await bot.download(pinned.document.file_id, destination=tmp)
+        con = sqlite3.connect(tmp)
+        try:
+            ok = con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        finally:
+            con.close()
+        if not ok or not _db_has_data(tmp):
+            raise RuntimeError("копия повреждена или пуста")
+        os.replace(tmp, DB_PATH)
+        backup_state["msg_id"] = pinned.message_id
+        print("База восстановлена из резервной копии.")
+        try:
+            await bot.send_message(BACKUP_CHAT_ID, f"♻️ База восстановлена из резервной копии ({escape(pinned.caption)}).")
+        except Exception:
+            pass
+    except Exception:
+        # Не затираем хорошую копию пустой базой, пока не разобрались
+        backup_state["enabled"] = False
+        logger.exception("Не удалось восстановить базу из резервной копии")
+
+async def backup_loop(bot: Bot):
+    while True:
+        await asyncio.sleep(BACKUP_INTERVAL_SEC)
+        try:
+            await send_backup(bot)
+        except Exception:
+            logger.exception("Не удалось отправить резервную копию")
+
+@router.message(Command("backup"))
+async def cmd_backup(message: Message, bot: Bot):
+    if not is_superadmin(message.from_user.id): return
+    try:
+        sent = await send_backup(bot, force=True)
+    except Exception as e:
+        return await message.answer(f"❌ Не удалось: {escape(str(e))}")
+    await message.answer("✅ Копия отправлена и закреплена." if sent else "Копия не отправлена, подробности в логах.")
+
 async def main():
+    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    await restore_if_missing(bot)
     await init_db()
     await load_admins()
-    bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
     router.message.outer_middleware(BanMiddleware())
     router.callback_query.outer_middleware(BanMiddleware())
@@ -2267,10 +2420,27 @@ async def main():
     print(f"Web server started on port {port}")
     # ---------------------------------------
 
+    # Render при деплое шлёт SIGTERM: корректно останавливаемся и успеваем отправить свежую копию
+    try:
+        asyncio.get_running_loop().add_signal_handler(
+            signal.SIGTERM, lambda: asyncio.create_task(dp.stop_polling()))
+    except (NotImplementedError, RuntimeError):
+        pass
+    try:
+        await send_backup(bot)
+    except Exception:
+        logger.exception("Не удалось отправить стартовую резервную копию")
+    backup_task = asyncio.create_task(backup_loop(bot))
+
     print("Bot started. Stop with Ctrl+C.")
     try:
         await dp.start_polling(bot)
     finally:
+        backup_task.cancel()
+        try:
+            await asyncio.wait_for(send_backup(bot), timeout=20)
+        except Exception:
+            logger.warning("Финальная резервная копия не отправлена")
         await bot.session.close()
 
 if __name__ == "__main__":
