@@ -2,6 +2,7 @@ import asyncio
 import os
 import csv
 import datetime
+import gzip
 import hashlib
 import io
 import json
@@ -2399,103 +2400,220 @@ async def stats(callback: CallbackQuery):
 # ---------- ЗАПУСК ----------
 # ---------- Резервная копия базы в Telegram ----------
 # На Render без постоянного диска файлы пропадают при каждом деплое.
-# Бот шлёт копию базы в личку первому админу из ADMIN_IDS (или BACKUP_CHAT_ID),
-# закрепляет её и при пустом старте восстанавливает базу из закреплённой копии.
-BACKUP_NAME = "bot_backup.db"
+# Бот шлёт сжатую копию базы в BACKUP_CHAT_ID (или в личку первому админу),
+# закрепляет её и при старте берёт то, что новее: локальную базу или копию.
+# У каждой копии есть номер seq (в подписи и в таблице backup_meta).
+BACKUP_NAME = "bot_backup.db.gz"
+BACKUP_NAMES = (BACKUP_NAME, "bot_backup.db")  # второе имя: копии старого формата
 BACKUP_TAG = "#botbackup"
-BACKUP_MAX_BYTES = 49 * 1024 * 1024
+BACKUP_MAX_BYTES = 19 * 1024 * 1024  # бот может скачать обратно не больше 20 МБ
 BACKUP_INTERVAL_SEC = max(1, int(os.getenv("BACKUP_INTERVAL_MIN", "5") or 5)) * 60
 BACKUP_CHAT_ID = int(os.getenv("BACKUP_CHAT_ID", "").strip() or ADMIN_IDS_TEXT.split(",")[0].strip())
-backup_state = {"hash": None, "msg_id": None, "enabled": True}
+# Разрешает старт без копии: только для самого первого запуска
+ALLOW_FRESH_DB = os.getenv("ALLOW_FRESH_DB", "").strip() == "1"
+# При деплое Render гасит старый инстанс примерно через 60 с (плюс до 30 с на выход).
+# Новый ждёт, чтобы забрать его последнюю копию. С постоянным диском поставьте 0.
+HANDOVER_WAIT_SEC = int(os.getenv("HANDOVER_WAIT_SEC", "100" if os.getenv("RENDER") else "0") or 0)
+BACKUP_LOCK = asyncio.Lock()
+backup_state = {"hash": None, "msg_id": None, "sent_at": None, "alerted": False}
 
-def _snapshot_sync(path: str):
-    src = sqlite3.connect(DB_PATH, timeout=DB_BUSY_TIMEOUT_SEC)
-    dst = sqlite3.connect(path)
+def _db_info(path: str):
+    """(seq, время последней активности) или None, если это не база бота."""
+    if not os.path.exists(path):
+        return None
+    try:
+        con = sqlite3.connect(path)
+        try:
+            tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "items" not in tables or "users" not in tables:
+                return None
+            seq = 0
+            if "backup_meta" in tables:
+                row = con.execute("SELECT seq FROM backup_meta WHERE id=1").fetchone()
+                seq = row[0] if row else 0
+            stamps = [""]
+            for table, column in (("users", "last_seen"), ("user_events", "created_at")):
+                try:
+                    stamps.append(con.execute(f"SELECT MAX({column}) FROM {table}").fetchone()[0] or "")
+                except sqlite3.OperationalError:
+                    pass  # в старой схеме нет таблицы или колонки
+            return seq, max(stamps)
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return None
+
+def _write_seq(con, seq: int):
+    con.execute("CREATE TABLE IF NOT EXISTS backup_meta (id INTEGER PRIMARY KEY CHECK (id=1), seq INTEGER NOT NULL)")
+    con.execute("INSERT OR REPLACE INTO backup_meta(id, seq) VALUES(1, ?)", (seq,))
+    con.commit()
+
+def _copy_db(source: str, target: str):
+    src = sqlite3.connect(source, timeout=DB_BUSY_TIMEOUT_SEC)
+    dst = sqlite3.connect(target)
     try:
         src.backup(dst)
     finally:
         dst.close()
         src.close()
 
-def _db_has_data(path: str) -> bool:
-    if not os.path.exists(path): return False
+def _content_hash(path: str) -> str:
+    """Хеш данных без служебной таблицы backup_meta."""
+    digest = hashlib.sha256()
+    con = sqlite3.connect(path)
     try:
-        con = sqlite3.connect(path)
-        try:
-            return con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='items'").fetchone() is not None
-        finally:
-            con.close()
-    except sqlite3.Error:
-        return False
+        for line in con.iterdump():
+            if "backup_meta" not in line:
+                digest.update(line.encode("utf-8", "replace"))
+    finally:
+        con.close()
+    return digest.hexdigest()
+
+def _pack_sync(path: str, seq: int) -> str:
+    con = sqlite3.connect(path)
+    try:
+        _write_seq(con, seq)
+    finally:
+        con.close()
+    packed = path + ".gz"
+    with open(path, "rb") as src, gzip.open(packed, "wb") as dst:
+        dst.write(src.read())
+    return packed
+
+def _local_seq() -> int:
+    info = _db_info(DB_PATH)
+    return info[0] if info else 0
+
+async def pinned_backup(bot: Bot):
+    """(сообщение, seq) закреплённой копии или (None, 0)."""
+    pinned = (await bot.get_chat(BACKUP_CHAT_ID)).pinned_message
+    doc = getattr(pinned, "document", None)
+    caption = getattr(pinned, "caption", None) or ""
+    if not doc or doc.file_name not in BACKUP_NAMES or not caption.startswith(BACKUP_TAG):
+        return None, 0
+    seq = 0
+    for word in caption.split():
+        if word.startswith("seq=") and word[4:].isdigit():
+            seq = int(word[4:])
+    return pinned, seq
+
+async def alert_admin(bot: Bot, text: str):
+    try:
+        await bot.send_message(BACKUP_CHAT_ID, escape(text))
+    except Exception:
+        logger.exception("Не удалось отправить предупреждение админу")
 
 async def send_backup(bot: Bot, force: bool = False) -> bool:
-    """True, если копия отправлена. Без изменений в базе повторно не шлёт."""
-    if not backup_state["enabled"]:
-        logger.warning("Резервные копии отключены: восстановление не удалось, чтобы не затереть старую копию.")
-        return False
-    with tempfile.TemporaryDirectory() as tmp:
-        path = os.path.join(tmp, BACKUP_NAME)
-        await asyncio.to_thread(_snapshot_sync, path)
-        size = os.path.getsize(path)
-        if size > BACKUP_MAX_BYTES:
-            logger.warning("База %s байт больше лимита Telegram, копия не отправлена", size)
-            return False
-        with open(path, "rb") as f:
-            digest = hashlib.sha256(f.read()).hexdigest()
-        if not force and digest == backup_state["hash"]:
-            return False
-        stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        msg = await bot.send_document(BACKUP_CHAT_ID, FSInputFile(path, filename=BACKUP_NAME),
-                                      caption=f"{BACKUP_TAG} {stamp}", disable_notification=True)
-    await bot.pin_chat_message(BACKUP_CHAT_ID, msg.message_id, disable_notification=True)
-    old = backup_state["msg_id"]
-    if old and old != msg.message_id:
-        try: await bot.unpin_chat_message(BACKUP_CHAT_ID, old)
-        except Exception: pass
-    backup_state.update(hash=digest, msg_id=msg.message_id)
-    logger.info("Резервная копия отправлена (%s байт)", size)
-    return True
+    """True, если копия отправлена и закреплена. Без изменений в базе повторно не шлёт."""
+    async with BACKUP_LOCK:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "bot_backup.db")
+            await asyncio.to_thread(_copy_db, DB_PATH, path)
+            digest = await asyncio.to_thread(_content_hash, path)
+            if not force and digest == backup_state["hash"]:
+                return False
+            local_seq = await asyncio.to_thread(_local_seq)
+            _, remote_seq = await pinned_backup(bot)
+            if remote_seq > local_seq:
+                raise RuntimeError(f"в чате копия новее (seq={remote_seq}, у этого бота {local_seq}). "
+                                   "Возможно, запущен второй экземпляр бота")
+            seq = local_seq + 1
+            packed = await asyncio.to_thread(_pack_sync, path, seq)
+            size = os.path.getsize(packed)
+            if size > BACKUP_MAX_BYTES:
+                raise RuntimeError(f"сжатая база {size} байт, Telegram не даст боту скачать её обратно")
+            stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+            msg = await bot.send_document(BACKUP_CHAT_ID, FSInputFile(packed, filename=BACKUP_NAME),
+                                          caption=f"{BACKUP_TAG} seq={seq} {stamp}", disable_notification=True)
+        await bot.pin_chat_message(BACKUP_CHAT_ID, msg.message_id, disable_notification=True)
+        async with DB_LOCK:
+            con = sqlite3.connect(DB_PATH, timeout=DB_BUSY_TIMEOUT_SEC)
+            try:
+                _write_seq(con, seq)
+            finally:
+                con.close()
+        old = backup_state["msg_id"]
+        if old and old != msg.message_id:
+            try: await bot.unpin_chat_message(BACKUP_CHAT_ID, old)
+            except Exception: pass
+        backup_state.update(hash=digest, msg_id=msg.message_id, sent_at=stamp, alerted=False)
+        logger.info("Резервная копия seq=%s отправлена (%s байт)", seq, size)
+        return True
 
-async def restore_if_missing(bot: Bot):
-    if _db_has_data(DB_PATH): return
+async def safe_backup(bot: Bot):
+    """Копия для фоновых задач: о сбое пишет админу один раз."""
     try:
-        chat = await bot.get_chat(BACKUP_CHAT_ID)
-        pinned = chat.pinned_message
-        if not (pinned and getattr(pinned, "document", None) and pinned.document.file_name == BACKUP_NAME
-                and (pinned.caption or "").startswith(BACKUP_TAG)):
-            print("Резервная копия не найдена: стартуем с чистой базой.")
+        await send_backup(bot)
+    except Exception as e:
+        logger.exception("Не удалось отправить резервную копию")
+        if not backup_state["alerted"]:
+            backup_state["alerted"] = True
+            await alert_admin(bot, f"⚠️ Резервная копия не создаётся: {e}")
+
+async def restore_database(bot: Bot):
+    """Выбирает самую свежую базу. При любой неясности бросает исключение:
+    лучше не запуститься, чем работать на старой базе и затереть ею копию."""
+    local = await asyncio.to_thread(_db_info, DB_PATH)
+    pinned, remote_seq = await pinned_backup(bot)
+    if pinned is None:
+        if (local and local[0] > 0) or ALLOW_FRESH_DB:
+            logger.warning("Закреплённой копии нет, работаем с локальной базой")
             return
-        folder = os.path.dirname(os.path.abspath(DB_PATH))
-        os.makedirs(folder, exist_ok=True)
-        tmp = DB_PATH + ".restore"
-        await bot.download(pinned.document.file_id, destination=tmp)
-        con = sqlite3.connect(tmp)
-        try:
-            ok = con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
-        finally:
-            con.close()
-        if not ok or not _db_has_data(tmp):
-            raise RuntimeError("копия повреждена или пуста")
-        os.replace(tmp, DB_PATH)
-        backup_state["msg_id"] = pinned.message_id
-        logger.info("База восстановлена из резервной копии: %s", pinned.caption)
-        print("База восстановлена из резервной копии.")
-        try:
-            await bot.send_message(BACKUP_CHAT_ID, f"♻️ База восстановлена из резервной копии ({escape(pinned.caption)}).")
-        except Exception:
-            pass
-    except Exception:
-        # Не затираем хорошую копию пустой базой, пока не разобрались
-        backup_state["enabled"] = False
-        logger.exception("Не удалось восстановить базу из резервной копии")
+        raise RuntimeError("не найдена закреплённая копия базы. Закрепите нужный файл bot_backup в чате копий "
+                           "(для самого первого запуска: ALLOW_FRESH_DB=1)")
+    backup_state["msg_id"] = pinned.message_id
+    if local and (local[0] > remote_seq or local[0] == remote_seq > 0):
+        logger.info("Локальная база не старее копии (seq=%s), восстановление не нужно", local[0])
+        return
+
+    os.makedirs(os.path.dirname(os.path.abspath(DB_PATH)), exist_ok=True)
+    tmp = DB_PATH + ".restore"
+    await bot.download(pinned.document.file_id, destination=tmp)
+    with open(tmp, "rb") as f:
+        raw = f.read()
+    if raw[:2] == b"\x1f\x8b":  # gzip
+        with open(tmp, "wb") as f:
+            f.write(gzip.decompress(raw))
+    con = sqlite3.connect(tmp)
+    try:
+        ok = con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        con.close()
+    remote = await asyncio.to_thread(_db_info, tmp)
+    if not ok or remote is None:
+        raise RuntimeError("закреплённая копия повреждена или это не база бота")
+
+    # Копии без номера (старый формат) сравниваем по последней активности
+    if local and local[0] == remote_seq == 0 and local[1] >= remote[1]:
+        os.remove(tmp)
+        return
+    if local:
+        await asyncio.to_thread(_copy_db, DB_PATH, DB_PATH + ".before_restore")
+    for suffix in ("-wal", "-shm"):
+        if os.path.exists(DB_PATH + suffix):
+            os.remove(DB_PATH + suffix)
+    os.replace(tmp, DB_PATH)
+    logger.info("База восстановлена из копии: %s", pinned.caption)
+    await alert_admin(bot, f"♻️ База восстановлена из резервной копии ({pinned.caption}). "
+                           f"Последняя активность в ней: {remote[1]} UTC")
 
 async def backup_loop(bot: Bot):
     while True:
         await asyncio.sleep(BACKUP_INTERVAL_SEC)
-        try:
-            await send_backup(bot)
-        except Exception:
-            logger.exception("Не удалось отправить резервную копию")
+        await safe_backup(bot)
+
+@router.message(Command("dbstatus"))
+async def cmd_dbstatus(message: Message):
+    if not is_superadmin(message.from_user.id): return
+    seq, activity = await asyncio.to_thread(_db_info, DB_PATH) or (0, "")
+    async with open_db() as db:
+        async with db.execute("SELECT (SELECT COUNT(*) FROM users), (SELECT COUNT(*) FROM items)") as cur:
+            users, items = await cur.fetchone()
+    await message.answer(
+        f"Пользователей: {users}\nМатериалов: {items}\nНомер копии: {seq}\n"
+        f"Последняя активность: {activity} UTC\n"
+        f"Копия с запуска: {backup_state['sent_at'] or 'не отправлялась'}\n"
+        f"Путь к базе: {escape(os.path.abspath(DB_PATH))}")
 
 @router.message(Command("backup"))
 async def cmd_backup(message: Message, bot: Bot):
@@ -2511,10 +2629,6 @@ async def main():
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("aiogram.event").setLevel(logging.WARNING)  # без строки на каждый апдейт
     bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    await restore_if_missing(bot)
-    await init_db()
-    await load_admins()
-    logger.info("База готова, админов: %s", len(ADMIN_CACHE))
     dp = Dispatcher(storage=SQLiteStorage())
     router.message.outer_middleware(BanMiddleware())
     router.callback_query.outer_middleware(BanMiddleware())
@@ -2534,21 +2648,34 @@ async def main():
     print(f"Web server started on port {port}")
     # ---------------------------------------
 
+    # Порт уже открыт, так что Render переключается и гасит старый инстанс
+    if HANDOVER_WAIT_SEC:
+        logger.info("Жду %s с, пока старый инстанс отправит последнюю копию", HANDOVER_WAIT_SEC)
+        await asyncio.sleep(HANDOVER_WAIT_SEC)
+    try:
+        await restore_database(bot)
+    except Exception as e:
+        logger.exception("Запуск остановлен: база не восстановлена")
+        await alert_admin(bot, f"⛔ Бот не запущен: {e}")
+        await bot.session.close()
+        await runner.cleanup()
+        raise SystemExit(1)
+    await init_db()
+    await load_admins()
+    logger.info("База готова, админов: %s", len(ADMIN_CACHE))
+
     # Render при деплое шлёт SIGTERM: корректно останавливаемся и успеваем отправить свежую копию
     try:
         asyncio.get_running_loop().add_signal_handler(
             signal.SIGTERM, lambda: asyncio.create_task(dp.stop_polling()))
     except (NotImplementedError, RuntimeError):
         pass
-    try:
-        await send_backup(bot)
-    except Exception:
-        logger.exception("Не удалось отправить стартовую резервную копию")
+    await safe_backup(bot)
     backup_task = asyncio.create_task(backup_loop(bot))
 
     print("Bot started. Stop with Ctrl+C.")
     try:
-        await dp.start_polling(bot)
+        await dp.start_polling(bot, close_bot_session=False)
     finally:
         backup_task.cancel()
         try:
